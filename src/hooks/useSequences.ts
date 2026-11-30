@@ -412,13 +412,33 @@ export function useSequenceNodes(sequenceId: string | undefined) {
       const isUUID = (str: string) => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(str);
 
       if (nodesToSave.length > 0) {
+        const triggerNodes = nodesToSave.filter(node => node.nodeType === "trigger");
+        if (triggerNodes.length > 1) {
+          throw new Error("O workflow só pode ter um bloco Início.");
+        }
+        const [triggerNode] = triggerNodes;
+        const findPersistedTriggerId = async () => {
+          const { data, error } = await supabase
+            .from("sequence_nodes")
+            .select("id")
+            .eq("sequence_id", sequenceId)
+            .eq("node_type", "trigger")
+            .maybeSingle();
+          if (error) throw error;
+          return data?.id;
+        };
+        // New and restored canvases can hold a different ID for the same Start block.
+        const persistedTriggerId = triggerNode ? await findPersistedTriggerId() : undefined;
+
         // Garantir unicidade absoluta de IDs dentro do payload
         const seenIds = new Set<string>();
+        if (persistedTriggerId) seenIds.add(persistedTriggerId);
         const idMapping: Record<string, string> = {};
 
         const rowsToUpsert = nodesToSave.map((node, index) => {
-          let nodeDbId = isUUID(node.localId) ? node.localId : crypto.randomUUID();
-          if (seenIds.has(nodeDbId)) {
+          const savedId = node === triggerNode ? persistedTriggerId : undefined;
+          let nodeDbId = savedId ?? (isUUID(node.localId) ? node.localId : crypto.randomUUID());
+          if (!savedId && seenIds.has(nodeDbId)) {
             nodeDbId = crypto.randomUUID();
           }
           seenIds.add(nodeDbId);
@@ -437,10 +457,24 @@ export function useSequenceNodes(sequenceId: string | undefined) {
           };
         });
 
-        // 1. Upsert preservando nós existentes e inserindo novos sem erro de chave duplicada
-        const { error: upsertError } = await supabase
+        const upsertNodes = () => supabase
           .from("sequence_nodes")
           .upsert(rowsToUpsert, { onConflict: "id" });
+        let { error: upsertError } = await upsertNodes();
+
+        // Another save can create Start after the lookup and before the insert.
+        if (triggerNode && upsertError?.code === "23505" &&
+            upsertError.message.includes("uq_sequence_nodes_single_trigger")) {
+          const currentTriggerId = await findPersistedTriggerId();
+          if (currentTriggerId) {
+            const triggerRow = rowsToUpsert.find(row => row.node_type === "trigger")!;
+            if (!rowsToUpsert.some(row => row !== triggerRow && row.id === currentTriggerId)) {
+              triggerRow.id = currentTriggerId;
+              idMapping[triggerNode.localId] = currentTriggerId;
+              ({ error: upsertError } = await upsertNodes());
+            }
+          }
+        }
 
         if (upsertError) throw upsertError;
 
