@@ -4881,7 +4881,6 @@ export function UnifiedNodeConfigPanel({
             {resolvedNodeType === "group_management" && (() => {
               const actions = (node.config.actions as any[]) || [];
               const groupActionsDef = [
-                { type: "group_create", label: "Criar Grupo", icon: Plus, category: "Criação" },
                 { type: "group_rename", label: "Renomear Grupo", icon: Pencil, category: "Edição" },
                 { type: "group_photo", label: "Alterar Foto", icon: Image, category: "Edição" },
                 { type: "group_description", label: "Alterar Descrição", icon: FileText, category: "Edição" },
@@ -4944,7 +4943,8 @@ export function UnifiedNodeConfigPanel({
                        <Accordion type="single" collapsible value={editingMessageId || ""} onValueChange={(val) => setEditingMessageId(val)}>
                          {actions.map((msg, idx) => {
                            const def = groupActionsDef.find(d => d.type === msg.type);
-                           const MsgIcon = def?.icon || Tag;
+                           const legacyCreate = msg.type === "group_create" ? NODE_TITLES.group_create : undefined;
+                           const MsgIcon = def?.icon || legacyCreate?.icon || Tag;
                            return (
                              <AccordionItem key={msg.id} value={msg.id} className="border border-slate-200 rounded-lg bg-white shadow-sm mb-2 px-1">
                                <AccordionTrigger className="hover:no-underline py-2.5 px-2 [&[data-state=open]]:border-b [&[data-state=open]]:border-slate-100">
@@ -4954,7 +4954,7 @@ export function UnifiedNodeConfigPanel({
                                        <MsgIcon className="h-3.5 w-3.5" />
                                      </div>
                                      <div className="text-left">
-                                       <p className="text-xs font-semibold text-slate-700">{def?.label || msg.type}</p>
+                                       <p className="text-xs font-semibold text-slate-700">{def?.label || legacyCreate?.title || msg.type}</p>
                                      </div>
                                    </div>
                                    <div className="flex items-center gap-0">
@@ -5010,7 +5010,7 @@ export function UnifiedNodeConfigPanel({
                               Nenhuma ação encontrada.
                             </CommandEmpty>
                             
-                            {["Criação", "Edição", "Moderação"].map(category => (
+                            {["Edição", "Moderação"].map(category => (
                               <CommandGroup key={category} heading={category} className="text-xs text-slate-500 mt-1 border-t border-slate-100">
                                 {groupActionsDef
                                   .filter(sub => sub.category === category)
