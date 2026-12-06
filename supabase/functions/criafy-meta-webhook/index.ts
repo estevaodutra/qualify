@@ -27,20 +27,22 @@ async function executionIdFor(accountId: string, commentId: string) {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
-async function processComment(db: ReturnType<typeof createClient>, instagramId: string, value: any) {
+async function processComment(db: ReturnType<typeof createClient>, instagramId: string, value: any, replayCompanyId?: string) {
   const commentId = value?.id ?? value?.comment_id;
   const mediaId = value?.media?.id ?? value?.media_id;
   if (!numericId(commentId) || !numericId(mediaId)) return;
 
-  const { data: accounts, error: accountError } = await db.from("criafy_instagram_accounts")
+  const accountsQuery = db.from("criafy_instagram_accounts")
     .select("company_id, access_token, connection_status").eq("instagram_account_id", instagramId);
+  const { data: accounts, error: accountError } = await (replayCompanyId
+    ? accountsQuery.eq("company_id", replayCompanyId) : accountsQuery);
   if (accountError) throw accountError;
-  if (!accounts?.length) {
+  if (!accounts?.length && !replayCompanyId) {
     console.info("Instagram: comentário recebido sem conta conectada correspondente.");
     return;
   }
 
-  const companyIds = [...new Set(accounts.map((account) => account.company_id))];
+  const companyIds = replayCompanyId ? [replayCompanyId] : [...new Set(accounts.map((account) => account.company_id))];
   const payload = {
     object: "instagram",
     entry: [{
@@ -55,6 +57,7 @@ async function processComment(db: ReturnType<typeof createClient>, instagramId: 
               ? value.media.media_product_type : undefined,
           },
           text: typeof value?.text === "string" ? value.text.slice(0, 2200) : undefined,
+          is_self: value?.is_self === true || value?.from?.id === instagramId,
           parent_id: numericId(value?.parent_id) ? value.parent_id : undefined,
         },
       }],
@@ -76,7 +79,7 @@ async function processComment(db: ReturnType<typeof createClient>, instagramId: 
     if (error) console.error("Instagram: não foi possível atualizar o log do comentário.", error.code);
   };
 
-  if (value?.from?.id === instagramId) {
+  if (value?.is_self === true || value?.from?.id === instagramId) {
     await Promise.all(companyIds.map((id) => record(id, "ignored", "Comentário da própria conta.")));
     return;
   }
@@ -84,7 +87,7 @@ async function processComment(db: ReturnType<typeof createClient>, instagramId: 
 
   const { data: workflows, error: workflowError } = await db.from("message_sequences")
     .select("id, user_id, company_id, group_campaign_id, sequence_nodes(id, node_type, config), sequence_connections(source_node_id, target_node_id, condition_path)")
-    .in("company_id", accounts.map((account) => account.company_id))
+    .in("company_id", companyIds)
     .eq("active", true).order("id");
   if (workflowError) {
     await Promise.all(companyIds.map((id) => record(id, "error", "Falha ao consultar os workflows ativos.")));
@@ -92,7 +95,7 @@ async function processComment(db: ReturnType<typeof createClient>, instagramId: 
   }
 
   for (const workflow of workflows ?? []) {
-    const account = accounts.find((item) => item.company_id === workflow.company_id);
+    const account = accounts?.find((item) => item.company_id === workflow.company_id);
     if (!account?.access_token || account.connection_status !== "CONNECTED") {
       reasons.set(workflow.company_id, "A conta do Instagram está desconectada ou sem autorização.");
       continue;
@@ -136,11 +139,30 @@ async function processComment(db: ReturnType<typeof createClient>, instagramId: 
           trigger_payload: { instagramAccountId: instagramId, mediaId, commentId, triggerId: trigger.id },
           started_at: startedAt,
         });
-        if (claimError?.code === "23505") {
-          await record(workflow.company_id, "duplicate", "Este comentário já foi processado.", workflow.id, executionId);
-          return;
+        let claimed = !claimError;
+        if (claimError?.code === "23505" && replayCompanyId) {
+          const { data: previous, error: previousError } = await db.from("workflow_executions")
+            .select("status, error_message").eq("id", executionId).eq("sequence_id", workflow.id).maybeSingle();
+          if (previousError) throw previousError;
+          const rejected = previous?.status === "error" && /HTTP (400|401|403|404|429)\b/.test(previous.error_message ?? "");
+          if (rejected) {
+            const { data: retry, error: retryError } = await db.from("workflow_executions")
+              .update({ status: "running", error_message: null, finished_at: null })
+              .eq("id", executionId).eq("status", "error").eq("error_message", previous.error_message)
+              .select("id").maybeSingle();
+            if (retryError) throw retryError;
+            claimed = Boolean(retry);
+            if (claimed) {
+              await db.from("instagram_comment_logs").update({ status: "received", detail: null })
+                .eq("company_id", workflow.company_id).eq("account_id", instagramId)
+                .eq("comment_id", commentId).eq("status", "error");
+            }
+          }
         }
-        if (claimError) {
+        if (!claimed && claimError?.code === "23505") {
+          return "already_claimed";
+        }
+        if (!claimed && claimError) {
           await record(workflow.company_id, "error", "Não foi possível registrar a execução do workflow.", workflow.id);
           throw claimError;
         }
@@ -186,7 +208,71 @@ async function processComment(db: ReturnType<typeof createClient>, instagramId: 
   await Promise.all([...reasons].map(([id, reason]) => record(id, "ignored", reason)));
 }
 
+async function replayComment(req: Request) {
+  const authorization = req.headers.get("Authorization");
+  if (!authorization?.startsWith("Bearer ")) return json({ error: "Acesso não autorizado." }, 401);
+  const db = createClient(required("SUPABASE_URL"), required("SUPABASE_SERVICE_ROLE_KEY"));
+  const { data: { user }, error: authError } = await db.auth.getUser(authorization.slice(7));
+  if (authError || !user) return json({ error: "Acesso não autorizado." }, 401);
+
+  const { companyId, accountId, commentId } = await req.json();
+  if (typeof companyId !== "string" || !/^[\da-f-]{36}$/i.test(companyId) ||
+      !numericId(accountId) || !numericId(commentId)) {
+    return json({ error: "Evento inválido." }, 400);
+  }
+  const { data: member } = await db.from("company_members").select("role")
+    .eq("company_id", companyId).eq("user_id", user.id).eq("is_active", true).maybeSingle();
+  if (!["owner", "admin"].includes(member?.role)) {
+    const { data: profile } = await db.from("profiles").select("role").eq("id", user.id).maybeSingle();
+    if (profile?.role !== "superadmin") return json({ error: "Só administradores podem reprocessar este evento." }, 403);
+  }
+
+  const query = () => db.from("instagram_comment_logs").select("status, detail, payload, workflow_id, execution_id")
+    .eq("company_id", companyId).eq("account_id", accountId).eq("comment_id", commentId).maybeSingle();
+  const { data: event, error } = await query();
+  if (error || !event) return json({ error: "Evento não encontrado." }, 404);
+  if (event.status === "sent" || event.status === "duplicate" || event.status === "matched") {
+    return json({ error: "O envio já foi confirmado ou está em processamento." }, 409);
+  }
+  if (event.execution_id && !/HTTP (400|401|403|404|429)\b/.test(event.detail ?? "")) {
+    return json({ error: "O resultado anterior não permite repetir o envio com segurança." }, 409);
+  }
+  if (event.detail === "Comentário da própria conta.") {
+    return json({ error: event.detail }, 422);
+  }
+  const value = event.payload?.entry?.[0]?.changes?.[0]?.value;
+  if (!value || value.id !== commentId) return json({ error: "Este evento antigo não tem payload salvo." }, 422);
+
+  if (!event.execution_id) {
+    await db.from("instagram_comment_logs").update({ status: "received", detail: null })
+      .eq("company_id", companyId).eq("account_id", accountId).eq("comment_id", commentId)
+      .in("status", ["error", "ignored"]);
+  }
+  const result = await processComment(db, accountId, value, companyId);
+  if (result === "already_claimed") {
+    return json({ error: "Já existe uma tentativa para este comentário que impede outro envio." }, 409);
+  }
+  const { data: updated, error: resultError } = await query();
+  if (resultError) throw resultError;
+  return json({ status: updated?.status, detail: updated?.detail, workflowId: updated?.workflow_id });
+}
+
 Deno.serve(async (req) => {
+  const origin = req.headers.get("Origin");
+  const cors = origin === "https://qualifys.app" ? {
+    "Access-Control-Allow-Origin": origin,
+    "Access-Control-Allow-Methods": "PATCH, OPTIONS",
+    "Access-Control-Allow-Headers": "authorization, apikey, content-type, x-client-info",
+    Vary: "Origin",
+  } : undefined;
+  if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: cors });
+  if (req.method === "PATCH") {
+    let response: Response;
+    try { response = await replayComment(req); }
+    catch { response = json({ error: "Não foi possível reprocessar o comentário." }, 503); }
+    for (const [key, value] of Object.entries(cors ?? {})) response.headers.set(key, value);
+    return response;
+  }
   if (req.method === "GET") {
     const params = new URL(req.url).searchParams;
     const token = Deno.env.get("META_WEBHOOK_VERIFY_TOKEN");
