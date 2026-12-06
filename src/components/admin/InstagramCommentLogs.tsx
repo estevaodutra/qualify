@@ -118,8 +118,7 @@ export function InstagramCommentLogs() {
               <tr>
                 {["Recebido em", "Conta", "Publicação", "Comentário", "Status", "Detalhe", "Ações"].map((title) => (
                   <th className="p-3" scope="col" key={title}>{title}</th>
-                  );
-              })}
+                ))}
               </tr>
             </thead>
             <tbody>
