@@ -23,19 +23,10 @@ describe("useVersionNotifier", () => {
     const newCommit = "a1b2c3d4e5f67890abcdef1234567890abcdef12";
 
     vi.spyOn(globalThis, "fetch").mockImplementation(async (url: any) => {
-      if (typeof url === "string" && url.includes("api.github.com")) {
+      if (typeof url === "string" && url === "/__git_version") {
         return {
           ok: true,
-          json: async () => [
-            {
-              sha: newCommit,
-              commit: {
-                message: "feat: super new feature",
-                author: { name: "Dev" },
-                committer: { date: "2026-10-05T12:00:00Z" },
-              },
-            },
-          ],
+          json: async () => ({ commit: newCommit, message: "feat: super new feature" }),
         } as any;
       }
       return { ok: false } as any;
@@ -58,19 +49,10 @@ describe("useVersionNotifier", () => {
     const newCommit = "b2c3d4e5f67890abcdef1234567890abcdef1234";
 
     vi.spyOn(globalThis, "fetch").mockImplementation(async (url: any) => {
-      if (typeof url === "string" && url.includes("api.github.com")) {
+      if (typeof url === "string" && url === "/__git_version") {
         return {
           ok: true,
-          json: async () => [
-            {
-              sha: newCommit,
-              commit: {
-                message: "fix: bugfix",
-                author: { name: "Dev" },
-                committer: { date: "2026-10-05T12:00:00Z" },
-              },
-            },
-          ],
+          json: async () => ({ commit: newCommit, message: "fix: bugfix" }),
         } as any;
       }
       return { ok: false } as any;

@@ -41,14 +41,14 @@ export function VersionUpdateBalloon() {
                   O sistema foi atualizado!
                 </h4>
                 <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-500/20 text-emerald-400 border border-emerald-500/30">
-                  <CheckCircle2 className="w-2.5 h-2.5" /> Git push OK
+                  <CheckCircle2 className="w-2.5 h-2.5" /> Publicada
                 </span>
               </div>
 
               <p className="text-xs text-white/75 leading-snug line-clamp-2">
                 {updateInfo.message
                   ? updateInfo.message
-                  : "Uma nova versão do sistema foi publicada via git push com sucesso."}
+                  : "Uma nova versão da Qualify está disponível."}
               </p>
 
               {/* Commit meta tag */}
