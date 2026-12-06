@@ -3,7 +3,7 @@ import {
   MessageSquare, Clock, GitBranch, Shuffle, Tag, Award, Send, Link2, Sliders, Sparkles,
   Image, Video, Music, FileText, Smile, BarChart3, MousePointerClick, List, MapPin, Contact, Calendar,
   Plus, Pencil, UserPlus, UserMinus, ShieldAlert, ShieldCheck, Settings, Radio, MessagesSquare, PhoneCall,
-  Workflow, Bell, FolderPlus, UsersRound, SendHorizontal
+  Workflow, Bell, FolderPlus, UsersRound, SendHorizontal, Instagram
 } from "lucide-react";
 import type { NodeCategory, NodeTypeInfo } from "./shared-types";
 
@@ -73,6 +73,7 @@ export const NODE_DEFINITIONS: NodeBlockDefinition[] = [
   },
   { blockType: "trigger_workflow", label: "Ativar outro fluxo", icon: Workflow, color: "bg-emerald-600" },
   { blockType: "notification", label: "Notificação", icon: Bell, color: "bg-amber-600" },
+  { blockType: "instagram_message", label: "Enviar mensagem", icon: Instagram, color: "bg-pink-600" },
   { blockType: "webhook_response", label: "Responder Webhook", icon: SendHorizontal, color: "bg-emerald-600" },
   { blockType: "create_group", label: "Criar Grupo", icon: FolderPlus, color: "bg-indigo-600" },
   { blockType: "group_management", label: "Gestão de Grupo", icon: MessagesSquare, color: "bg-slate-700" },
@@ -283,6 +284,7 @@ export function getDefaultConfigForBlock(blockType: string): Record<string, unkn
         error: true
       }
     };
+    case "instagram_message": return { message: "" };
     case "webhook_response": return {
       responseMode: "n8n_raw", // "n8n_raw" | "group_data" | "custom_json"
       statusCode: 200,
@@ -334,6 +336,13 @@ export function toNodeCategories(isGroup?: boolean): NodeCategory[] {
   const categories: NodeCategory[] = [
     { id: "core", label: "Blocos principais", nodes: core },
     { id: "channels", label: "Canais", nodes: channels },
+    {
+      id: "instagram",
+      label: "Instagram",
+      nodes: NODE_DEFINITIONS
+        .filter((block) => block.blockType === "instagram_message")
+        .map((block) => ({ type: block.blockType, label: block.label, icon: block.icon, color: block.color })),
+    },
     { id: "advanced", label: "Avançado", nodes: advanced },
   ];
 

@@ -1,3 +1,5 @@
+import { Label } from "@/components/ui/label";
+import { Textarea } from "@/components/ui/textarea";
 import { UnifiedNodeConfigPanel } from "@/components/sequences/UnifiedNodeConfigPanel";
 import { Sliders } from "lucide-react";
 import { LocalNode } from "@/components/sequences/shared-types";
@@ -37,32 +39,48 @@ export function NodeParametersPanel({
           <Sliders className="h-4 w-4 text-[#8A3CFF]" /> Parâmetros (Configurações)
         </h3>
       </div>
-      <div className="p-0">
-        <UnifiedNodeConfigPanel
-          node={node}
-          onUpdate={onUpdate}
-          onClose={() => {}}
-          open={true}
-          mode={mode}
-          isGroup={isGroup}
-          nodes={nodes}
-          connections={connections}
-          onDeleteConnection={onDeleteConnection}
-          onManualSend={onManualSend}
-          isSendingManual={isSendingManual}
-          sequenceId={sequenceId}
-          referencePayload={referencePayload}
-          renderMediaUploader={(props) => (
-            <MediaUploader
-              mediaType={props.mediaType as "image" | "video" | "audio" | "document" | "sticker"}
-              currentUrl={props.currentUrl}
-              onUpload={props.onUpload}
-              onUrlChange={props.onUrlChange}
-              placeholder={props.placeholder}
-            />
-          )}
-        />
-      </div>
+      {node.nodeType === "instagram_message" ? (
+        <div className="space-y-2 p-4">
+          <Label htmlFor="instagram-message-text">Mensagem</Label>
+          <Textarea
+            id="instagram-message-text"
+            placeholder="Escreva a mensagem que a pessoa vai receber"
+            value={String(node.config.message ?? "")}
+            onChange={(event) => onUpdate({ ...node.config, message: event.target.value })}
+            rows={5}
+          />
+          <p className="text-xs text-muted-foreground">
+            Use depois de um gatilho de comentário do Instagram. O envio automático ainda não está disponível.
+          </p>
+        </div>
+      ) : (
+        <div className="p-0">
+          <UnifiedNodeConfigPanel
+            node={node}
+            onUpdate={onUpdate}
+            onClose={() => {}}
+            open={true}
+            mode={mode}
+            isGroup={isGroup}
+            nodes={nodes}
+            connections={connections}
+            onDeleteConnection={onDeleteConnection}
+            onManualSend={onManualSend}
+            isSendingManual={isSendingManual}
+            sequenceId={sequenceId}
+            referencePayload={referencePayload}
+            renderMediaUploader={(props) => (
+              <MediaUploader
+                mediaType={props.mediaType as "image" | "video" | "audio" | "document" | "sticker"}
+                currentUrl={props.currentUrl}
+                onUpload={props.onUpload}
+                onUrlChange={props.onUrlChange}
+                placeholder={props.placeholder}
+              />
+            )}
+          />
+        </div>
+      )}
     </div>
   );
 }
