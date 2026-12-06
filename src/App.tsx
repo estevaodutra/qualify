@@ -236,6 +236,7 @@ const App = () => {
                       <Route path="/cronogramas" element={<SprintOSPage />} />
                       <Route path="/cronogramas/:workspaceId" element={<SprintOSPage />} />
                       <Route path="/criafy" element={<CriafyHub />} />
+                      <Route path="/integrations/instagram/callback" element={<CriafyHub />} />
                       <Route path="/criafy/tiktok/callback" element={<CriafyTikTokCallback />} />
                       <Route path="/criafy/youtube/callback" element={<CriafyYouTubeCallback />} />
                       <Route path="/criafy/estrategia/:accountId" element={<AccountStrategyPage />} />

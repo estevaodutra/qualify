@@ -104,19 +104,10 @@ const META_URLS: MetaUrlItem[] = [
     id: "oauth_redirect_prod",
     category: "OAuth",
     field: "Redirecionamento OAuth (Produção)",
-    url: "https://qualifys.app/criafy",
-    description: "URI autorizada que recebe o código de consentimento OAuth do Instagram Login for Business.",
+    url: "https://qualifys.app/integrations/instagram/callback",
+    description: "URL de retorno do Login Unificado do Instagram da Qualify.",
     metaLocation: "Instagram > Configurações de API > URIs de Redirecionamento OAuth Válidos",
     status: "Ativo",
-  },
-  {
-    id: "oauth_redirect_dev",
-    category: "OAuth",
-    field: "Redirecionamento OAuth (Dev Local)",
-    url: "http://localhost:8080/criafy",
-    description: "URI autorizada para testes em ambiente de desenvolvimento local.",
-    metaLocation: "Instagram > Configurações de API > URIs de Redirecionamento OAuth Válidos",
-    status: "Configurado",
   },
   {
     id: "webhook_callback",
@@ -128,20 +119,11 @@ const META_URLS: MetaUrlItem[] = [
     status: "Ativo",
   },
   {
-    id: "webhook_verify_token",
-    category: "Webhooks",
-    field: "Token de Verificação do Webhook",
-    url: "criafy_meta_webhook_2026",
-    description: "Segredo compartilhado para validação do handshake (hub.verify_token).",
-    metaLocation: "Webhooks > Instagram > Token de Verificação",
-    status: "Configurado",
-  },
-  {
     id: "backend_oauth_exchange",
     category: "OAuth",
     field: "Endpoint Backend de Troca de Token",
     url: "https://qualify-supabase.d2x.site/functions/v1/criafy-instagram-oauth",
-    description: "Edge Function que recebe o code temporário e gera o Long-Lived User/Page Access Token.",
+    description: "Edge Function que troca o código temporário pelo token emitido pela configuração da Qualify.",
     metaLocation: "Backend Supabase (Automático via CriafyHub)",
     status: "Ativo",
   },
@@ -149,13 +131,13 @@ const META_URLS: MetaUrlItem[] = [
 
 export default function AdminCriafy() {
   const [copiedId, setCopiedId] = useState<string | null>(null);
-  const [appId, setAppId] = useState("1601939487668355");
+  const [appId, setAppId] = useState("1765794647815993");
   const [appSecret, setAppSecret] = useState("");
   const [showSecret, setShowSecret] = useState(false);
   const [isSavingSecret, setIsSavingSecret] = useState(false);
   const [secretStatus, setSecretStatus] = useState<{ configured: boolean; masked?: string | null; appId?: string }>({
     configured: false,
-    appId: "1601939487668355",
+    appId: "1765794647815993",
   });
 
   // Estados para Gestão de Contas Vinculadas
@@ -252,7 +234,7 @@ export default function AdminCriafy() {
 
       let configured = false;
       let masked: string | null = null;
-      let currentAppId = "1601939487668355";
+      let currentAppId = "1765794647815993";
 
       if (data && Array.isArray(data)) {
         for (const item of data) {
@@ -270,50 +252,29 @@ export default function AdminCriafy() {
         }
       }
 
-      setSecretStatus({ configured, masked, appId: currentAppId });
+      setSecretStatus({ configured: configured && currentAppId === "1765794647815993", masked, appId: currentAppId });
     } catch (_) {
-      setSecretStatus({ configured: false, appId: "1601939487668355" });
+      setSecretStatus({ configured: false, appId: "1765794647815993" });
     }
   };
 
   const handleSaveSecret = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!appId.trim() || appId.trim().length < 5) {
-      toast.error("Informe um Meta App ID válido.");
+    const newAppId = appId.trim();
+    const newAppSecret = appSecret.trim();
+    if (newAppId !== "1765794647815993" || newAppSecret.length < 8) {
+      toast.error("Informe o App ID e o App Secret do novo aplicativo da Qualify.");
       return;
     }
 
     setIsSavingSecret(true);
     try {
-      // 1. Salvar App ID
-      await supabase.from("platform_settings").upsert(
-        {
-          key: "meta_app_id",
-          value: appId.trim(),
-          description: "Meta App ID Principal da Criafy",
-          updated_at: new Date().toISOString(),
-        },
-        { onConflict: "key" }
-      );
-
-      // 2. Salvar App Secret se informado
-      if (appSecret.trim()) {
-        if (appSecret.trim().length < 8) {
-          toast.error("O App Secret deve ter no mínimo 8 caracteres.");
-          setIsSavingSecret(false);
-          return;
-        }
-
-        await supabase.from("platform_settings").upsert(
-          {
-            key: "instagram_app_secret",
-            value: appSecret.trim(),
-            description: "Meta App Secret para Criafy OAuth",
-            updated_at: new Date().toISOString(),
-          },
-          { onConflict: "key" }
-        );
-      }
+      const updatedAt = new Date().toISOString();
+      const { error } = await supabase.from("platform_settings").upsert([
+        { key: "meta_app_id", value: newAppId, description: "Meta App ID do Instagram da Qualify", updated_at: updatedAt },
+        { key: "instagram_app_secret", value: newAppSecret, description: "Meta App Secret do Instagram da Qualify", updated_at: updatedAt },
+      ], { onConflict: "key" });
+      if (error) throw error;
 
       toast.success("Credenciais da Meta salvas com sucesso!");
       setAppSecret("");
@@ -344,7 +305,7 @@ export default function AdminCriafy() {
               <CriafyLogo className="h-full w-full object-contain" />
             </div>
             <div>
-              <h1 className="text-2xl font-bold tracking-tight">Criafy — Painel de URLs & Meta Developers</h1>
+              <h1 className="text-2xl font-bold tracking-tight">Qualify — Integração com Instagram</h1>
               <p className="text-sm text-muted-foreground">
                 Central oficial de parâmetros, endpoints e URLs homologadas para configuração no Meta for Developers.
               </p>
@@ -396,12 +357,12 @@ export default function AdminCriafy() {
               <Key className="h-4 w-4 text-indigo-500" />
             </CardDescription>
             <div className="flex items-center justify-between pt-1">
-              <CardTitle className="text-lg font-mono font-bold">{secretStatus.appId || "1601939487668355"}</CardTitle>
+              <CardTitle className="text-lg font-mono font-bold">{secretStatus.appId || "1765794647815993"}</CardTitle>
               <Button
                 variant="ghost"
                 size="icon"
                 className="h-8 w-8"
-                onClick={() => copyToClipboard(secretStatus.appId || "1601939487668355", "app_id", "Meta App ID")}
+                onClick={() => copyToClipboard(secretStatus.appId || "1765794647815993", "app_id", "Meta App ID")}
               >
                 {copiedId === "app_id" ? <Check className="h-4 w-4 text-emerald-500" /> : <Copy className="h-4 w-4" />}
               </Button>
@@ -811,7 +772,7 @@ export default function AdminCriafy() {
                 <Input
                   id="meta_app_id"
                   type="text"
-                  placeholder="Ex: 1601939487668355"
+                  placeholder="Ex: 1765794647815993"
                   value={appId}
                   onChange={(e) => setAppId(e.target.value)}
                   className="font-mono text-xs"
@@ -847,7 +808,7 @@ export default function AdminCriafy() {
 
             <div className="flex items-center justify-between pt-1">
               <p className="text-[11px] text-muted-foreground">
-                Localização na Meta: <strong>developers.facebook.com</strong> &gt; <strong>Criafy</strong> &gt; <strong>Configurações do aplicativo</strong> &gt; <strong>Básico</strong>.
+                Localização na Meta: <strong>developers.facebook.com</strong> &gt; <strong>Qualify.app | CRM</strong> &gt; <strong>Configurações do aplicativo</strong> &gt; <strong>Básico</strong>.
               </p>
               <Button
                 type="submit"
@@ -994,7 +955,7 @@ export default function AdminCriafy() {
               <div className="space-y-1">
                 <p className="font-semibold text-foreground">Instagram Login for Business</p>
                 <p className="text-xs text-muted-foreground">
-                  No produto <strong>Instagram</strong> &gt; <strong>Configurações de API</strong>, cadastre o URI de Redirecionamento OAuth: <code className="font-mono">https://qualifys.app/criafy</code>.
+                  No produto <strong>Instagram</strong> &gt; <strong>Configurações de API</strong>, cadastre o URI de Redirecionamento OAuth: <code className="font-mono">https://qualifys.app/integrations/instagram/callback</code>.
                 </p>
               </div>
             </div>
@@ -1006,7 +967,7 @@ export default function AdminCriafy() {
               <div className="space-y-1">
                 <p className="font-semibold text-foreground">Webhooks da Meta</p>
                 <p className="text-xs text-muted-foreground">
-                  No produto <strong>Webhooks</strong>, selecione <strong>Instagram</strong>. Em URL de retorno, insira a Edge Function do Supabase e o token <code className="font-mono">criafy_meta_webhook_2026</code>. Em seguida, assine os campos desejados (ex: <code className="font-mono">feed, comments, messages</code>).
+                  No produto <strong>Webhooks</strong>, selecione <strong>Instagram</strong>. Em URL de retorno, insira a Edge Function do Supabase e o token o token configurado no servidor. Em seguida, assine os campos desejados (ex: <code className="font-mono">feed, comments, messages</code>).
                 </p>
               </div>
             </div>
@@ -1074,7 +1035,7 @@ export default function AdminCriafy() {
                 <Badge variant="outline" className="text-[10px]">Segredo</Badge>
               </div>
               <p className="text-muted-foreground text-[11px] font-sans">
-                Valor padrão: <code className="font-mono text-foreground font-bold">criafy_meta_webhook_2026</code>
+                Valor padrão: <code className="font-mono text-foreground font-bold">(configurado no servidor)</code>
               </p>
             </div>
 

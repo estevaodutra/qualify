@@ -170,7 +170,17 @@ const ExpirationCountdown = ({ expirationDate }: { expirationDate: string }) => 
   );
 };
 
-export default function Instances() {
+interface InstancesProps {
+  onRequestConnection?: () => void;
+  addDialogOpen?: boolean;
+  onAddDialogOpenChange?: (open: boolean) => void;
+}
+
+export default function Instances({
+  onRequestConnection,
+  addDialogOpen,
+  onAddDialogOpenChange,
+}: InstancesProps = {}) {
   const { t } = useLanguage();
   const { activeCompanyId } = useCompany();
   const { toast } = useToast();
@@ -187,7 +197,10 @@ export default function Instances() {
     isDeleting 
   } = useInstances();
   const [showConfigDialog, setShowConfigDialog] = useState(false);
-  const [showAddDialog, setShowAddDialog] = useState(false);
+  const [localAddDialogOpen, setLocalAddDialogOpen] = useState(false);
+  const showAddDialog = addDialogOpen ?? localAddDialogOpen;
+  const setShowAddDialog = onAddDialogOpenChange ?? setLocalAddDialogOpen;
+  const requestConnection = onRequestConnection ?? (() => setShowAddDialog(true));
   const [showDeleteDialog, setShowDeleteDialog] = useState(false);
   const [showDisconnectDialog, setShowDisconnectDialog] = useState(false);
   const [selectedInstance, setSelectedInstance] = useState<Instance | null>(null);
@@ -742,10 +755,10 @@ export default function Instances() {
           </Button>
           <Button 
             className="h-10 px-5 gap-2.5 rounded-xl gradient-primary glow-primary font-semibold shadow-lg transition-all hover:opacity-90 active:scale-95" 
-            onClick={() => setShowAddDialog(true)}
+            onClick={requestConnection}
           >
             <Plus className="h-4 w-4" />
-            Nova Instância
+            Nova conexão
           </Button>
         </div>
       } />
@@ -948,7 +961,7 @@ export default function Instances() {
               <p className="mt-1 text-sm text-muted-foreground">
                 {t("instances.connectNewInstance")}
               </p>
-              <Button className="mt-4" onClick={() => setShowAddDialog(true)}>
+              <Button className="mt-4" onClick={requestConnection}>
                 {t("instances.addInstance")}
               </Button>
             </CardContent>
@@ -1188,7 +1201,7 @@ export default function Instances() {
       <Dialog open={showAddDialog} onOpenChange={setShowAddDialog}>
         <DialogContent>
           <DialogHeader>
-            <DialogTitle>{t("instances.addNewInstance")}</DialogTitle>
+            <DialogTitle>Conectar WhatsApp</DialogTitle>
             <DialogDescription>
               {t("instances.connectNewInstance")}
             </DialogDescription>
@@ -1213,7 +1226,7 @@ export default function Instances() {
                 <SelectContent>
                   <SelectItem value="Z-API">Z-API</SelectItem>
                   <SelectItem value="Evolution API">Evolution API</SelectItem>
-                  <SelectItem value="Meta Business API">Meta Business API</SelectItem>
+                  <SelectItem value="Meta Business API">WhatsApp Business API (Meta)</SelectItem>
                   <SelectItem value="WAHA">
                     <div className="flex items-center gap-2" title="Implementação em fase BETA. Algumas funcionalidades podem não funcionar corretamente.">
                       WAHA
@@ -1334,7 +1347,7 @@ export default function Instances() {
                 <SelectContent>
                   <SelectItem value="Z-API">Z-API</SelectItem>
                   <SelectItem value="Evolution API">Evolution API</SelectItem>
-                  <SelectItem value="Meta Business API">Meta Business API</SelectItem>
+                  <SelectItem value="Meta Business API">WhatsApp Business API (Meta)</SelectItem>
                   <SelectItem value="WAHA">
                     <div className="flex items-center gap-2" title="Implementação em fase BETA. Algumas funcionalidades podem não funcionar corretamente.">
                       WAHA

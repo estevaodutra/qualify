@@ -20,6 +20,38 @@ const weekdayLabel = (days: any): string => {
 };
 
 export const TRIGGER_DEFINITIONS: Record<string, TriggerDefinition> = {
+  instagram_follow: {
+    type: "instagram_follow",
+    label: "Novo seguidor",
+    description: "Disponível após a Meta habilitar o evento de novo seguidor para a integração.",
+    category: "instagram",
+    icon: UserPlus,
+    color: "bg-pink-600",
+    status: "coming_soon",
+    supportedBy: ["group_sequence"],
+    defaultConfig: {},
+    summaryBuilder: () => ({ title: "Novo seguidor no Instagram" }),
+    validate: () => [],
+  },
+  instagram_comment: {
+    type: "instagram_comment",
+    label: "Comentário em publicação",
+    description: "Selecione uma publicação do Instagram e filtre o comentário por palavra-chave, se quiser.",
+    category: "instagram",
+    icon: MessageCircle,
+    color: "bg-pink-600",
+    status: "available",
+    supportedBy: ["group_sequence"],
+    defaultConfig: {},
+    summaryBuilder: (config) => ({
+      title: "Comentário no Instagram",
+      subtitle: [config.mediaId, config.keyword].filter(Boolean).join(" · "),
+    }),
+    validate: (config) => [
+      ...(!/^\d+$/.test(String(config.instagramAccountId ?? "").trim()) ? ["Informe o ID da conta do Instagram."] : []),
+      ...(!/^\d+$/.test(String(config.mediaId ?? "").trim()) ? ["Informe o ID da publicação do Instagram."] : []),
+    ],
+  },
   manual: {
     type: "manual",
     label: "Execução manual da automação por lead ou contato",
@@ -379,7 +411,7 @@ export const TRIGGER_DEFINITIONS: Record<string, TriggerDefinition> = {
 };
 
 export function getTriggerDefinitionsForEngine(engine: "dispatch_sequence" | "group_sequence") {
-  return Object.values(TRIGGER_DEFINITIONS);
+  return Object.values(TRIGGER_DEFINITIONS).filter((definition) => definition.category !== "instagram" || definition.supportedBy.includes(engine));
 }
 
 export function getTriggerDefinition(type: string): TriggerDefinition | undefined {

@@ -1,3 +1,4 @@
+import { InstagramCommentConfig } from "@/components/sequences/triggers/configs/InstagramCommentConfig";
 import { useState, useEffect } from "react";
 import { Sheet, SheetContent } from "@/components/ui/sheet";
 import { Button } from "@/components/ui/button";
@@ -166,6 +167,13 @@ export function NodeEditorModal({
     if (!currentNodeId) return;
 
     if (node?.nodeType === "trigger" && activeTrigger) {
+      if (activeTrigger.type === "instagram_comment") {
+        const errors = getTriggerDefinition(activeTrigger.type)?.validate(localConfig) ?? [];
+        if (errors.length > 0) {
+          toast.error(errors.join(" "));
+          return;
+        }
+      }
       const currentTriggers = (node.config.triggers as any[]) || [];
       const updatedTriggers = currentTriggers.map(t => 
         t.id === activeTrigger.id ? { ...t, config: localConfig } : t
@@ -644,6 +652,10 @@ export function NodeEditorModal({
                         <div className="text-[10px] text-muted-foreground mb-2">
                           Configuração do gatilho
                         </div>
+
+                        {selectorValue === "instagram_comment" && (
+                          <InstagramCommentConfig config={triggerConfig} onChange={handleTriggerConfigChange} />
+                        )}
 
                         {selectorValue === "webhook" && (
                           <WebhookFieldMappings

@@ -41,7 +41,7 @@ import { CustomFieldsTab } from "@/components/settings/CustomFieldsTab";
 import { usePushNotifications } from "@/hooks/usePushNotifications";
 import { SettingsLayout } from "@/components/settings/SettingsLayout";
 import MembersPage from "@/pages/settings/MembersPage";
-import Instances from "@/pages/Instances";
+import { SettingsConnections } from "@/components/settings/SettingsConnections";
 import { TagsTab } from "@/components/settings/TagsTab";
 import { DataCleanupTab } from "@/components/settings/DataCleanupTab";
 import { CredentialsTab } from "@/components/settings/CredentialsTab";
@@ -359,7 +359,7 @@ export default function Settings() {
       {location.pathname === "/settings/members" || location.pathname === "/configuracoes/membros" ? (
         <MembersPage />
       ) : location.pathname === "/settings/connections" ? (
-        <Instances />
+        <SettingsConnections />
       ) : location.pathname === "/settings/custom-fields" || location.pathname === "/settings/fields" ? (
         <CustomFieldsTab />
       ) : location.pathname === "/settings/tags" ? (

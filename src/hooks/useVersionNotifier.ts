@@ -6,11 +6,9 @@ export interface VersionUpdateInfo {
   message: string;
   author?: string;
   date?: string;
-  source: "github" | "server" | "dev";
+  source: "server" | "dev";
 }
 
-const GITHUB_REPO = import.meta.env.VITE_GITHUB_REPO || "estevaodutra/qualify";
-const GITHUB_BRANCH = import.meta.env.VITE_GITHUB_BRANCH || "master";
 const POLL_INTERVAL_MS = 35 * 1000; // 35 seconds
 const MIN_RECHECK_INTERVAL_MS = 15 * 1000; // 15 seconds debounce on focus
 
@@ -43,82 +41,13 @@ export function useVersionNotifier(initialBaseline?: string) {
     setIsChecking(true);
 
     try {
-      let remoteCommit: string | null = null;
-      let remoteMessage = "";
-      let remoteAuthor = "";
-      let remoteDate = "";
-      let source: VersionUpdateInfo["source"] = "github";
-
-      // 1. In dev mode, check local git server endpoint first for instant reflection
-      if (import.meta.env.DEV) {
-        try {
-          const devRes = await fetch(`/__git_version?_t=${now}`);
-          if (devRes.ok) {
-            const devData = await devRes.json();
-            if (devData.commit) {
-              remoteCommit = devData.commit;
-              remoteMessage = devData.message || "";
-              remoteDate = devData.builtAt || "";
-              source = "dev";
-            }
-          }
-        } catch {
-          // fallback to github
-        }
-      }
-
-      // 2. Query GitHub Commits API (detects git push immediately on GitHub)
-      if (!remoteCommit) {
-        try {
-          const ghRes = await fetch(
-            `https://api.github.com/repos/${GITHUB_REPO}/commits?sha=${GITHUB_BRANCH}&per_page=1`,
-            {
-              headers: {
-                Accept: "application/vnd.github.v3+json",
-              },
-            }
-          );
-
-          if (ghRes.ok) {
-            const commits = await ghRes.json();
-            if (Array.isArray(commits) && commits.length > 0) {
-              const latest = commits[0];
-              remoteCommit = latest.sha;
-              remoteMessage = latest.commit?.message?.split("\n")[0] || "";
-              remoteAuthor = latest.commit?.author?.name || "";
-              remoteDate = latest.commit?.committer?.date || "";
-              source = "github";
-            }
-          }
-        } catch (ghErr) {
-          console.warn("[VersionNotifier] GitHub API check skipped/failed, falling back to static version.json", ghErr);
-        }
-      }
-
-      // 3. Fallback to /version.json on server
-      if (!remoteCommit) {
-        try {
-          const verRes = await fetch(`/version.json?_t=${now}`, {
-            cache: "no-store",
-          });
-          if (verRes.ok) {
-            const verData = await verRes.json();
-            if (verData.commit) {
-              remoteCommit = verData.commit;
-              remoteMessage = verData.message || "";
-              remoteDate = verData.builtAt || "";
-              source = "server";
-            }
-          }
-        } catch (verErr) {
-          console.warn("[VersionNotifier] /version.json check failed", verErr);
-        }
-      }
-
-      if (!remoteCommit) {
-        setIsChecking(false);
-        return;
-      }
+      const source = import.meta.env.DEV ? "dev" : "server";
+      const endpoint = source === "dev" ? "/__git_version" : "/version.json";
+      const response = await fetch(endpoint, { cache: "no-store" });
+      if (!response.ok) return;
+      const version = await response.json();
+      const remoteCommit = typeof version.commit === "string" ? version.commit.trim() : "";
+      if (!remoteCommit) return;
 
       const activeBaseline = currentCommitRef.current;
 
@@ -131,10 +60,15 @@ export function useVersionNotifier(initialBaseline?: string) {
       }
 
       // Compare remote commit with active baseline
-      if (remoteCommit !== activeBaseline) {
+      if (remoteCommit === activeBaseline) {
+        setHasUpdate(false);
+        setUpdateInfo(null);
+      } else {
         // Check if user already dismissed this specific commit in this session
         const dismissedSha = sessionStorage.getItem("dismissed_version_sha");
         if (dismissedSha === remoteCommit) {
+          setHasUpdate(false);
+          setUpdateInfo(null);
           setIsChecking(false);
           return;
         }
@@ -142,9 +76,8 @@ export function useVersionNotifier(initialBaseline?: string) {
         setUpdateInfo({
           commit: remoteCommit,
           shortCommit: remoteCommit.substring(0, 7),
-          message: remoteMessage,
-          author: remoteAuthor,
-          date: remoteDate,
+          message: version.message || "",
+          date: version.builtAt || "",
           source,
         });
         setHasUpdate(true);
@@ -167,8 +100,7 @@ export function useVersionNotifier(initialBaseline?: string) {
   // Reload page cleanly to update
   const reloadPage = useCallback(() => {
     if (updateInfo?.commit) {
-      // Clear dismissed sha on reload so next updates won't be suppressed
-      sessionStorage.removeItem("dismissed_version_sha");
+      sessionStorage.setItem("dismissed_version_sha", updateInfo.commit);
     }
 
     // Update service worker if registered
