@@ -33,7 +33,7 @@ async function processComment(db: ReturnType<typeof createClient>, instagramId: 
   if (!numericId(commentId) || !numericId(mediaId)) return;
 
   const accountsQuery = db.from("criafy_instagram_accounts")
-    .select("company_id, access_token, connection_status").eq("instagram_account_id", instagramId);
+    .select("company_id, access_token, connection_status, username").eq("instagram_account_id", instagramId);
   const { data: accounts, error: accountError } = await (replayCompanyId
     ? accountsQuery.eq("company_id", replayCompanyId) : accountsQuery);
   if (accountError) throw accountError;
@@ -126,6 +126,23 @@ async function processComment(db: ReturnType<typeof createClient>, instagramId: 
           continue;
         }
 
+        const includeProfileButton = target.config?.includeProfileButton === true;
+        const username = typeof account.username === "string" ? account.username.trim().replace(/^@/, "") : "";
+        if (includeProfileButton && !/^[a-zA-Z0-9_.]{1,30}$/.test(username)) {
+          reasons.set(workflow.company_id, "Reconecte o Instagram para obter o nome de usuário do perfil.");
+          continue;
+        }
+        const instagramMessage = includeProfileButton ? {
+          attachment: {
+            type: "template",
+            payload: {
+              template_type: "button",
+              text: message,
+              buttons: [{ type: "web_url", title: "Ver perfil", url: `https://www.instagram.com/${username}/` }],
+            },
+          },
+        } : { text: message };
+
         const executionId = await executionIdFor(instagramId, commentId);
         const startedAt = new Date().toISOString();
         const { error: claimError } = await db.from("workflow_executions").insert({
@@ -174,7 +191,7 @@ async function processComment(db: ReturnType<typeof createClient>, instagramId: 
           const response = await fetch(`https://graph.facebook.com/v27.0/${instagramId}/messages`, {
             method: "POST",
             headers: { ...headers, Authorization: `Bearer ${account.access_token}` },
-            body: JSON.stringify({ recipient: { comment_id: commentId }, message: { text: message } }),
+            body: JSON.stringify({ recipient: { comment_id: commentId }, message: instagramMessage }),
             signal: AbortSignal.timeout(8000),
           });
           const result = await response.json();

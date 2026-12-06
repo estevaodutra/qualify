@@ -1,4 +1,5 @@
 import { Label } from "@/components/ui/label";
+import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import { UnifiedNodeConfigPanel } from "@/components/sequences/UnifiedNodeConfigPanel";
 import { Sliders } from "lucide-react";
@@ -49,9 +50,19 @@ export function NodeParametersPanel({
             onChange={(event) => onUpdate({ ...node.config, message: event.target.value })}
             rows={5}
           />
-          <p className="text-xs text-muted-foreground">
-            Use depois de um gatilho de comentário do Instagram. O envio automático ainda não está disponível.
-          </p>
+          <div className="flex items-center gap-2 pt-2">
+            <Switch
+              id="instagram-profile-button"
+              checked={node.config.includeProfileButton === true}
+              onCheckedChange={(includeProfileButton) => onUpdate({ ...node.config, includeProfileButton })}
+            />
+            <Label htmlFor="instagram-profile-button">Adicionar botão Ver perfil</Label>
+          </div>
+          {node.config.includeProfileButton === true && (
+            <p className="text-xs text-muted-foreground">
+              Abre o perfil da conta que recebeu o comentário. A pessoa pode seguir pelo Instagram.
+            </p>
+          )}
         </div>
       ) : (
         <div className="p-0">
