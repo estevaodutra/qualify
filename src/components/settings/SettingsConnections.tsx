@@ -56,7 +56,18 @@ export function SettingsConnections() {
         {accounts.data?.length === 0 && <p>Nenhuma conta do Instagram neste workspace.</p>}
         {accounts.data?.map((account) => (
           <div key={account.id} className="flex items-center justify-between rounded-lg border p-4">
-            <span>@{account.username}</span>
+            <div className="space-y-1">
+              <span>@{account.username}</span>
+              {account.connection_status === "CONNECTED" && (
+                <p className="text-xs text-muted-foreground">
+                  {account.metadata?.comments_webhook?.subscribed === true
+                    ? "Comentários inscritos na Meta"
+                    : account.metadata?.comments_webhook
+                      ? `A Meta não confirmou a inscrição de comentários (${account.metadata.comments_webhook.status}).`
+                      : "Reconecte o Instagram para inscrever os eventos de comentário."}
+                </p>
+              )}
+            </div>
             <span>{account.connection_status === "CONNECTED" ? "Conectada" : "Desconectada"}</span>
           </div>
         ))}

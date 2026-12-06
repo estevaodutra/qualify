@@ -84,6 +84,38 @@ async function getQualifyInstagramCredentials(adminClient: ReturnType<typeof cre
   return { appId, appSecret: appSecret.trim() };
 }
 
+async function subscribeInstagramComments(account: {
+  instagram_account_id?: string;
+  access_token?: string;
+  metadata?: { facebook_page_id?: string };
+}) {
+  if (!account.access_token) return "token_missing";
+  const candidates = [
+    { id: account.instagram_account_id, fields: "comments", asset: "instagram" },
+    { id: account.metadata?.facebook_page_id, fields: "feed", asset: "page" },
+  ];
+  const results: string[] = [];
+  for (const candidate of candidates) {
+    if (!candidate.id || !/^\d+$/.test(candidate.id)) continue;
+    try {
+      const url = new URL(`https://graph.facebook.com/v27.0/${candidate.id}/subscribed_apps`);
+      url.searchParams.set("subscribed_fields", candidate.fields);
+      const response = await fetch(url, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${account.access_token}` },
+        signal: AbortSignal.timeout(6000),
+      });
+      const result = await response.json();
+      if (response.ok && result.success === true) return `subscribed:${candidate.asset}`;
+      const metaCode = Number(result.error?.code);
+      results.push(`${candidate.asset}:${response.status}${metaCode > 0 ? `/meta-${metaCode}` : ""}`);
+    } catch {
+      results.push(`${candidate.asset}:request_failed`);
+    }
+  }
+  return results.join(",") || "asset_missing";
+}
+
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response(null, { headers: corsHeaders });
 
@@ -532,6 +564,17 @@ Deno.serve(async (req) => {
         }
       }
 
+      const commentSubscriptions = await Promise.all(connectedAccounts.map(async (account) => {
+        const status = await subscribeInstagramComments(account);
+        debugLogs.push(`comments_subscription:${status}`);
+        const subscribed = status.startsWith("subscribed:");
+        const metadata = { ...account.metadata, comments_webhook: { subscribed, status } };
+        const { error } = await adminClient.from("criafy_instagram_accounts")
+          .update({ metadata }).eq("id", account.id).eq("company_id", companyId);
+        if (error) debugLogs.push("comments_subscription_status_not_saved");
+        return { accountId: account.id, subscribed, status };
+      }));
+
       // Salva log de execução em platform_settings para diagnóstico em tempo real
       try {
         await adminClient.from("platform_settings").upsert({
@@ -559,7 +602,8 @@ Deno.serve(async (req) => {
       return jsonResponse({
         success: true,
         count: connectedAccounts.length,
-        accounts: connectedAccounts,
+        accounts: connectedAccounts.map(({ access_token: _token, ...account }) => account),
+        commentSubscriptions,
       });
     }
 
