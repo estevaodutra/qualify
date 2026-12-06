@@ -256,7 +256,7 @@ export default function CriafyHub() {
   useEffect(() => {
     const handleReceivedSuccess = (data: any) => {
       const count = data.count || 1;
-      toast.success(`Sucesso! ${count} conta(s) do Instagram conectada(s).`, {
+      toast.success(count === 1 ? "Conta do Instagram conectada com sucesso na Qualify." : `${count} contas do Instagram conectadas com sucesso na Qualify.`, {
         id: "oauth-process",
       });
       if (data.accounts && Array.isArray(data.accounts) && data.accounts.length > 0) {
@@ -280,12 +280,12 @@ export default function CriafyHub() {
       if (code && state) {
         toast.loading("Processando autorização da Meta e validando conta...", { id: "oauth-process" });
         try {
-          const redirectUri = `${window.location.origin}/criafy`;
+          const redirectUri = `${window.location.origin}/integrations/instagram/callback`;
           const targetCoId = activeCompanyId || extractCompanyIdFromState(state);
           if (!targetCoId) throw new Error("ID da empresa não identificado no retorno OAuth.");
           const res = await criafyService.exchangeOAuthCode(targetCoId, code, redirectUri, state);
           const count = res.count || (res.accounts ? res.accounts.length : 1);
-          toast.success(`Sucesso! ${count} conta(s) do Instagram conectada(s).`, { id: "oauth-process" });
+          toast.success(count === 1 ? "Conta do Instagram conectada com sucesso na Qualify." : `${count} contas do Instagram conectadas com sucesso na Qualify.`, { id: "oauth-process" });
           if (res.accounts && Array.isArray(res.accounts) && res.accounts.length > 0) {
             setAccounts((prev) => {
               const map = new Map();
@@ -428,7 +428,7 @@ export default function CriafyHub() {
             "Retorno OAuth sem state de segurança. Por favor, tente conectar novamente."
           );
         }
-        const redirectUri = `${window.location.origin}/criafy`;
+        const redirectUri = `${window.location.origin}/integrations/instagram/callback`;
         const res = await criafyService.exchangeOAuthCode(
           targetCompanyId,
           cleanCode,
@@ -437,7 +437,7 @@ export default function CriafyHub() {
         );
 
         const count = res.count || (res.accounts ? res.accounts.length : 1);
-        toast.success(`Sucesso! ${count} conta(s) do Instagram conectada(s).`, {
+        toast.success(count === 1 ? "Conta do Instagram conectada com sucesso na Qualify." : `${count} contas do Instagram conectadas com sucesso na Qualify.`, {
           id: "oauth-process",
         });
 
@@ -461,7 +461,11 @@ export default function CriafyHub() {
         });
       } finally {
         clearOAuthParams();
-        await loadAccounts();
+        if (window.location.pathname === "/integrations/instagram/callback") {
+          navigate("/settings/connections?channel=instagram", { replace: true });
+        } else {
+          await loadAccounts();
+        }
       }
       return;
     }
@@ -1219,12 +1223,6 @@ export default function CriafyHub() {
       <AddAccountModal
         open={addAccountOpen}
         onOpenChange={setAddAccountOpen}
-        onSuccess={(acc) => {
-          loadAccounts();
-          if (acc) {
-            handleOpenValidation(acc);
-          }
-        }}
       />
 
       <ConnectionValidationModal

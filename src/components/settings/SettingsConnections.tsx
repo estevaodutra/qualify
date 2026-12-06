@@ -60,8 +60,7 @@ export function SettingsConnections() {
             <span>{account.connection_status === "CONNECTED" ? "Conectada" : "Desconectada"}</span>
           </div>
         ))}
-        <AddAccountModal open={open} onOpenChange={setOpen} instagramOnly
-          onSuccess={() => { setOpen(false); void accounts.refetch(); }} />
+        <AddAccountModal open={open} onOpenChange={setOpen} instagramOnly />
       </TabsContent>
       <Dialog open={channelPickerOpen} onOpenChange={setChannelPickerOpen}>
         <DialogContent>
