@@ -1,3 +1,4 @@
+import { InstagramCommentConfig } from "@/components/sequences/triggers/configs/InstagramCommentConfig";
 import { useState, useEffect } from "react";
 import { Sheet, SheetContent } from "@/components/ui/sheet";
 import { Button } from "@/components/ui/button";
@@ -653,35 +654,7 @@ export function NodeEditorModal({
                         </div>
 
                         {selectorValue === "instagram_comment" && (
-                          <div className="space-y-4 rounded-xl border p-4">
-                            <label className="block space-y-1">
-                              <span>ID da conta do Instagram</span>
-                              <Input
-                                inputMode="numeric"
-                                value={String(triggerConfig.instagramAccountId ?? "")}
-                                onChange={(event) => handleTriggerConfigChange({ ...triggerConfig, instagramAccountId: event.target.value })}
-                              />
-                            </label>
-                            <label className="block space-y-1">
-                              <span>ID da publicação</span>
-                              <Input
-                                inputMode="numeric"
-                                value={String(triggerConfig.mediaId ?? "")}
-                                onChange={(event) => handleTriggerConfigChange({ ...triggerConfig, mediaId: event.target.value })}
-                              />
-                            </label>
-                            <label className="block space-y-1">
-                              <span>Palavra-chave (opcional)</span>
-                              <Input
-                                placeholder="Ex.: QUERO"
-                                value={String(triggerConfig.keyword ?? "")}
-                                onChange={(event) => handleTriggerConfigChange({ ...triggerConfig, keyword: event.target.value })}
-                              />
-                            </label>
-                            <p className="text-xs text-muted-foreground">
-                              Com palavra-chave, o texto completo do comentário deve corresponder, independentemente de maiúsculas. O disparo automático depende da integração do webhook com o workflow.
-                            </p>
-                          </div>
+                          <InstagramCommentConfig config={triggerConfig} onChange={handleTriggerConfigChange} />
                         )}
 
                         {selectorValue === "webhook" && (

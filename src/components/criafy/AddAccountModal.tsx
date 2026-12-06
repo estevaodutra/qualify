@@ -1,3 +1,4 @@
+import { Link } from "react-router-dom";
 import React, { useState, useEffect, useRef } from "react";
 import {
   Dialog,
@@ -30,11 +31,12 @@ interface AddAccountModalProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onSuccess: (account?: any) => void;
+  instagramOnly?: boolean;
 }
 
 type SocialPlatform = "instagram" | "tiktok" | "youtube";
 
-export function AddAccountModal({ open, onOpenChange, onSuccess }: AddAccountModalProps) {
+export function AddAccountModal({ open, onOpenChange, onSuccess, instagramOnly = false }: AddAccountModalProps) {
   const { activeCompanyId } = useCompany();
   const [selectedPlatform, setSelectedPlatform] = useState<SocialPlatform>("instagram");
   const [acceptedYouTubePrivacy, setAcceptedYouTubePrivacy] = useState(false);
@@ -67,7 +69,7 @@ export function AddAccountModal({ open, onOpenChange, onSuccess }: AddAccountMod
   // Pré-carrega a URL de autorização da Meta quando o modal é aberto
   useEffect(() => {
     let isMounted = true;
-    if (open && activeCompanyId && selectedPlatform === "instagram") {
+    if (open && instagramOnly && activeCompanyId && selectedPlatform === "instagram") {
       const redirectUri = `${window.location.origin}/criafy`;
       setLoadingUrl(true);
       criafyService
@@ -86,6 +88,7 @@ export function AddAccountModal({ open, onOpenChange, onSuccess }: AddAccountMod
     }
 
     if (!open) {
+      setConnectionUrl(null);
       setAcceptedYouTubePrivacy(false);
       setCopied(false);
       setLoadingConnect(false);
@@ -102,7 +105,7 @@ export function AddAccountModal({ open, onOpenChange, onSuccess }: AddAccountMod
     return () => {
       isMounted = false;
     };
-  }, [open, activeCompanyId, selectedPlatform]);
+  }, [open, activeCompanyId, selectedPlatform, instagramOnly]);
 
   const getOrFetchAuthUrl = async (): Promise<string> => {
     if (connectionUrl) return connectionUrl;
@@ -211,7 +214,7 @@ export function AddAccountModal({ open, onOpenChange, onSuccess }: AddAccountMod
             const redirectUri = `${window.location.origin}/criafy`;
             const res = await criafyService.exchangeOAuthCode(activeCompanyId, code, redirectUri, state);
             const count = res.count || (res.accounts ? res.accounts.length : 1);
-            toast.success(`Sucesso! ${count} conta(s) do Instagram conectada(s).`, {
+            toast.success(count === 1 ? "Conta do Instagram conectada com sucesso na Qualify." : `${count} contas do Instagram conectadas com sucesso na Qualify.`, {
               id: "oauth-process",
             });
             onSuccess(res.accounts?.[0]);
@@ -300,7 +303,7 @@ export function AddAccountModal({ open, onOpenChange, onSuccess }: AddAccountMod
             Selecione a Plataforma
           </span>
 
-          <div className="grid grid-cols-3 gap-2.5">
+          <div className={instagramOnly ? "hidden" : "grid grid-cols-3 gap-2.5"}>
             {/* Instagram (Ativo / Oficial) */}
             <button
               type="button"
@@ -376,7 +379,11 @@ export function AddAccountModal({ open, onOpenChange, onSuccess }: AddAccountMod
         </div>
 
         {/* 2. ÁREA DE CONEXÃO DO INSTAGRAM */}
-        {selectedPlatform === "instagram" ? (
+        {selectedPlatform === "instagram" && !instagramOnly ? (
+          <Button asChild>
+            <Link to="/settings/connections?channel=instagram">Conectar Instagram em Conexões</Link>
+          </Button>
+        ) : selectedPlatform === "instagram" ? (
           <div className="space-y-4 pt-1">
             {/* Opção 1: Conectar diretamente */}
             <div className="p-4 rounded-2xl bg-card border border-border/80 shadow-xs space-y-3">
