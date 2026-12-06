@@ -41,7 +41,27 @@ async function processComment(db: ReturnType<typeof createClient>, instagramId: 
   }
 
   const companyIds = [...new Set(accounts.map((account) => account.company_id))];
+  const payload = {
+    object: "instagram",
+    entry: [{
+      id: instagramId,
+      changes: [{
+        field: "comments",
+        value: {
+          id: commentId,
+          media: {
+            id: mediaId,
+            media_product_type: typeof value?.media?.media_product_type === "string"
+              ? value.media.media_product_type : undefined,
+          },
+          text: typeof value?.text === "string" ? value.text.slice(0, 2200) : undefined,
+          parent_id: numericId(value?.parent_id) ? value.parent_id : undefined,
+        },
+      }],
+    }],
+  };
   const logRows = companyIds.map((companyId) => ({
+    payload,
     company_id: companyId, account_id: instagramId, comment_id: commentId, media_id: mediaId, status: "received",
   }));
   const { error: logError } = await db.from("instagram_comment_logs")

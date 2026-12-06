@@ -1,6 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
-import { RefreshCw } from "lucide-react";
+import { Code, RefreshCw } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Badge } from "@/components/ui/badge";
 import { supabase } from "@/integrations/supabase/client";
 import { useCompany } from "@/contexts/CompanyContext";
@@ -21,6 +22,7 @@ interface CommentLog {
   received_at: string;
   status: keyof typeof labels;
   detail: string | null;
+  payload: Record<string, unknown> | null;
 }
 
 const dateFormat = new Intl.DateTimeFormat("pt-BR", {
@@ -34,7 +36,7 @@ export function InstagramCommentLogs() {
     enabled: Boolean(activeCompanyId),
     queryFn: async () => {
       const { data, error } = await (supabase as any).from("instagram_comment_logs")
-        .select("account_id, comment_id, media_id, received_at, status, detail")
+        .select("account_id, comment_id, media_id, received_at, status, detail, payload")
         .eq("company_id", activeCompanyId).order("received_at", { ascending: false }).limit(100);
       if (error) throw error;
       return (data ?? []) as CommentLog[];
@@ -60,7 +62,7 @@ export function InstagramCommentLogs() {
           <table className="w-full text-left text-sm">
             <thead className="bg-muted/50">
               <tr>
-                {["Recebido em", "Conta", "Publicação", "Comentário", "Status", "Detalhe"].map((title) => (
+                {["Recebido em", "Conta", "Publicação", "Comentário", "Status", "Detalhe", "Payload"].map((title) => (
                   <th className="p-3" scope="col" key={title}>{title}</th>
                 ))}
               </tr>
@@ -76,6 +78,32 @@ export function InstagramCommentLogs() {
                     <Badge variant={event.status === "error" ? "destructive" : "secondary"}>{labels[event.status]}</Badge>
                   </td>
                   <td className="p-3 text-muted-foreground">{event.detail || "—"}</td>
+                  <td className="p-3">
+                    <Popover>
+                      <PopoverTrigger asChild>
+                        <Button type="button" size="icon" variant="ghost" title="Ver payload"
+                          aria-label={`Ver payload do comentário ${event.comment_id}`}>
+                          <Code className="h-4 w-4" aria-hidden="true" />
+                        </Button>
+                      </PopoverTrigger>
+                      <PopoverContent align="end" aria-label="Payload do comentário"
+                        className="w-[min(26rem,calc(100vw-2rem))] space-y-2">
+                        <p className="text-sm font-semibold">Payload do comentário</p>
+                        {!event.payload && (
+                          <p className="text-xs text-muted-foreground">
+                            Neste evento antigo, só os identificadores foram registrados.
+                          </p>
+                        )}
+                        <pre tabIndex={0} className="max-h-60 overflow-auto whitespace-pre-wrap break-all rounded-md bg-muted p-3 text-xs">
+                          {JSON.stringify(event.payload ?? {
+                            account_id: event.account_id,
+                            media_id: event.media_id,
+                            comment_id: event.comment_id,
+                          }, null, 2)}
+                        </pre>
+                      </PopoverContent>
+                    </Popover>
+                  </td>
                 </tr>
               ))}
             </tbody>
