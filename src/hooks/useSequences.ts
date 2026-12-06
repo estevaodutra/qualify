@@ -412,21 +412,32 @@ export function useSequenceNodes(sequenceId: string | undefined) {
       const isUUID = (str: string) => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(str);
 
       if (nodesToSave.length > 0) {
-        // Garantir unicidade absoluta de IDs dentro do payload
-        const seenIds = new Set<string>();
-        const idMapping: Record<string, string> = {};
+        const triggerCount = nodesToSave.filter((node) => node.nodeType === "trigger").length;
+        if (triggerCount > 1) throw new Error("O workflow deve ter apenas um bloco Início.");
 
+        const findSavedTrigger = async () => {
+          const { data, error } = await supabase.from("sequence_nodes")
+            .select("id")
+            .eq("sequence_id", sequenceId)
+            .eq("node_type", "trigger")
+            .maybeSingle();
+          if (error) throw error;
+          return data?.id;
+        };
+
+        const idMapping: Record<string, string> = {};
+        const savedTriggerId = triggerCount ? await findSavedTrigger() : undefined;
+        const seenIds = new Set<string>();
         const rowsToUpsert = nodesToSave.map((node, index) => {
-          let nodeDbId = isUUID(node.localId) ? node.localId : crypto.randomUUID();
-          if (seenIds.has(nodeDbId)) {
-            nodeDbId = crypto.randomUUID();
-          }
+          const persistedId = node.nodeType === "trigger" ? savedTriggerId : undefined;
+          let nodeDbId = persistedId ?? (isUUID(node.localId) ? node.localId : crypto.randomUUID());
+          if (seenIds.has(nodeDbId)) nodeDbId = crypto.randomUUID();
           seenIds.add(nodeDbId);
           idMapping[node.localId] = nodeDbId;
 
           return {
             id: nodeDbId,
-            sequence_id: sequenceId!,
+            sequence_id: sequenceId,
             user_id: user.id,
             company_id: companyId,
             node_type: node.nodeType,
@@ -437,11 +448,17 @@ export function useSequenceNodes(sequenceId: string | undefined) {
           };
         });
 
-        // 1. Upsert preservando nós existentes e inserindo novos sem erro de chave duplicada
-        const { error: upsertError } = await supabase
-          .from("sequence_nodes")
-          .upsert(rowsToUpsert, { onConflict: "id" });
-
+        const saveRows = () => supabase.from("sequence_nodes").upsert(rowsToUpsert, { onConflict: "id" });
+        let { error: upsertError } = await saveRows();
+        if (upsertError?.code === "23505" && upsertError.message.includes("uq_sequence_nodes_single_trigger")) {
+          const index = nodesToSave.findIndex((node) => node.nodeType === "trigger");
+          const canonicalId = index >= 0 ? await findSavedTrigger() : undefined;
+          if (canonicalId && canonicalId !== rowsToUpsert[index].id) {
+            rowsToUpsert[index].id = canonicalId;
+            idMapping[nodesToSave[index].localId] = canonicalId;
+            ({ error: upsertError } = await saveRows());
+          }
+        }
         if (upsertError) throw upsertError;
 
         // 2. Limpar apenas os nós que foram deletados da tela pelo usuário

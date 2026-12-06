@@ -1,4 +1,4 @@
-import { useState, useCallback, useEffect, useLayoutEffect, useRef, ReactNode, Fragment } from "react";
+import { useState, useCallback, useEffect, useLayoutEffect, useMemo, useRef, ReactNode, Fragment } from "react";
 import { supabase } from "@/integrations/supabase/client";
 import { useCompany } from "@/contexts/CompanyContext";
 import { LocalNode, LocalConnection, NodeCategory, RandomizerBranch, TriggerItem, normalizePollOptions } from "./shared-types";
@@ -341,7 +341,12 @@ export function UnifiedSequenceBuilder({
   const isSavingRef = useRef(false);
   const pendingSaveRef = useRef<{nds: LocalNode[], cns: LocalConnection[], wConfig: Record<string, unknown>, name: string} | null>(null);
 
-  const saveChangesDebounced = useCallback(
+  const onSaveRef = useRef(onSave);
+  useLayoutEffect(() => {
+    onSaveRef.current = onSave;
+  }, [onSave]);
+
+  const saveChangesDebounced = useMemo(() =>
     debounce(async (nds: LocalNode[], cns: LocalConnection[], wConfig: Record<string, unknown>, name: string) => {
       if (isSavingRef.current) {
         pendingSaveRef.current = { nds, cns, wConfig, name };
@@ -351,7 +356,7 @@ export function UnifiedSequenceBuilder({
       isSavingRef.current = true;
       setAutoSaveStatus("saving");
       try {
-        await onSave(name, nds, cns, wConfig);
+        await onSaveRef.current(name, nds, cns, wConfig);
         setAutoSaveStatus("saved");
         setTimeout(() => setAutoSaveStatus("idle"), 2000);
       } catch (err) {
@@ -366,8 +371,10 @@ export function UnifiedSequenceBuilder({
         }
       }
     }, 1500),
-    [onSave]
+    [sequenceId]
   );
+
+  useEffect(() => () => saveChangesDebounced.cancel(), [saveChangesDebounced]);
 
   // Initialize and auto-position if nodes lack coordinates.
   useEffect(() => {
@@ -1116,6 +1123,8 @@ export function UnifiedSequenceBuilder({
       return;
     }
     
+    saveChangesDebounced.cancel();
+    pendingSaveRef.current = null;
     isSavingRef.current = true;
     setAutoSaveStatus("saving");
     try {
