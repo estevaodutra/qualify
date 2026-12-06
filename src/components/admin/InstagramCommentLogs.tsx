@@ -182,7 +182,8 @@ export function InstagramCommentLogs() {
                       </div>
                     </td>
                   </tr>
-              ))}
+                );
+              })}
             </tbody>
           </table>
         </div>
