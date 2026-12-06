@@ -237,12 +237,15 @@ Deno.serve(async (req) => {
       // A) Conjunto de alvos conhecidos e descobertos
       const candidateIgIds = new Set<string>();
       const candidatePageIds = new Set<string>();
+      let tokenOwnerId: string | undefined;
 
       // 1. Inspeciona o token na Meta para extrair os target_ids reais concedidos nos granular_scopes
       try {
         const debugTokenUrl = `https://graph.facebook.com/debug_token?input_token=${userAccessToken}&access_token=${appId}|${appSecret}`;
         const debugRes = await fetch(debugTokenUrl);
         const debugData = await debugRes.json();
+        const debugOwner = debugData?.data?.user_id;
+        tokenOwnerId = typeof debugOwner === "string" && /^\d+$/.test(debugOwner) ? debugOwner : undefined;
         const granularScopes = debugData?.data?.granular_scopes || [];
         for (const gs of granularScopes) {
           if (Array.isArray(gs.target_ids)) {
@@ -256,6 +259,24 @@ Deno.serve(async (req) => {
         debugLogs.push(`debug_token_targets=ig:[${Array.from(candidateIgIds).join(",")}],pages:[${Array.from(candidatePageIds).join(",")}]`);
       } catch (e: any) {
         debugLogs.push(`debug_token_err=${e.message}`);
+      }
+
+      // Unified login can assign Instagram directly to the system user.
+      try {
+        const assignedUrl = new URL(
+          `https://graph.facebook.com/v21.0/${tokenOwnerId ?? "me"}/assigned_instagram_accounts`,
+        );
+        assignedUrl.searchParams.set("fields", "id");
+        const assignedResponse = await fetch(assignedUrl, {
+          headers: { Authorization: `Bearer ${userAccessToken}` },
+        });
+        const assigned = await assignedResponse.json();
+        for (const account of Array.isArray(assigned.data) ? assigned.data : []) {
+          if (typeof account?.id === "string" && /^\d+$/.test(account.id)) candidateIgIds.add(account.id);
+        }
+        debugLogs.push(`assigned_instagram_status=${assignedResponse.status}; candidates=${candidateIgIds.size}`);
+      } catch {
+        debugLogs.push("assigned_instagram_request_failed");
       }
 
       // 2. Consulta direta de cada Página candidata
@@ -529,10 +550,10 @@ Deno.serve(async (req) => {
       } catch (_) {}
 
       if (connectedAccounts.length === 0) {
-        const pageNames = foundPages.length > 0 ? foundPages.join(", ") : "Nenhuma página retornada";
-        throw new Error(
-          `Nenhuma conta profissional do Instagram vinculada foi retornada pela Meta. Página(s) autorizada(s): [${pageNames}]. Certifique-se de que: 1) A conta do Instagram é Profissional (Criador ou Comercial); 2) Ela está vinculada a uma Página do Facebook no Meta Business Suite; 3) Se o app Criafy estiver em Modo de Desenvolvimento na Meta, adicione o perfil de teste em 'Funções do Aplicativo > Testadores' no portal developers.facebook.com.`
-        );
+        return jsonResponse({
+          success: false,
+          error: "A Meta autorizou o aplicativo da Qualify, mas nenhuma conta profissional do Instagram pôde ser localizada. Reconecte e confira se o perfil profissional aparece entre os ativos autorizados.",
+        }, 422);
       }
 
       return jsonResponse({
