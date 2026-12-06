@@ -17,6 +17,7 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/u
 import { Badge } from "@/components/ui/badge";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { InstagramCommentLogs } from "@/components/admin/InstagramCommentLogs";
 import { CriafyLogsTab } from "@/components/admin/CriafyLogsTab";
 import { Api4comLogsTab } from "@/components/admin/Api4comLogsTab";
 import { 
@@ -473,11 +474,11 @@ export default function Logs() {
         <TabsList className="grid w-full max-w-2xl grid-cols-3">
           <TabsTrigger value="whatsapp" className="gap-2 font-medium">
             <MessageSquare className="h-4 w-4 text-emerald-600" />
-            WhatsApp / Disparos
+            WhatsApp
           </TabsTrigger>
           <TabsTrigger value="criafy" className="gap-2 font-medium">
             <Instagram className="h-4 w-4 text-purple-600" />
-            Qualify / Criafy (Meta)
+            Instagram
           </TabsTrigger>
           <TabsTrigger value="api4com" className="gap-2 font-medium">
             <PhoneCall className="h-4 w-4 text-indigo-600" />
@@ -730,7 +731,14 @@ export default function Logs() {
         </TabsContent>
 
         <TabsContent value="criafy" className="space-y-6 m-0">
-          <CriafyLogsTab />
+          <Tabs defaultValue="comments" className="space-y-4">
+            <TabsList aria-label="Logs do Instagram">
+              <TabsTrigger value="comments">Comentários e DMs</TabsTrigger>
+              <TabsTrigger value="publications">Publicações</TabsTrigger>
+            </TabsList>
+            <TabsContent value="comments"><InstagramCommentLogs /></TabsContent>
+            <TabsContent value="publications"><CriafyLogsTab /></TabsContent>
+          </Tabs>
         </TabsContent>
 
         <TabsContent value="api4com" className="space-y-6 m-0">

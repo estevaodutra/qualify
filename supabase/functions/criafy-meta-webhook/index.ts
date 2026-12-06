@@ -30,23 +30,53 @@ async function executionIdFor(accountId: string, commentId: string) {
 async function processComment(db: ReturnType<typeof createClient>, instagramId: string, value: any) {
   const commentId = value?.id ?? value?.comment_id;
   const mediaId = value?.media?.id ?? value?.media_id;
-  if (!numericId(commentId) || !numericId(mediaId) || value?.from?.id === instagramId) return;
+  if (!numericId(commentId) || !numericId(mediaId)) return;
 
   const { data: accounts, error: accountError } = await db.from("criafy_instagram_accounts")
-    .select("company_id, access_token").eq("instagram_account_id", instagramId)
-    .eq("connection_status", "CONNECTED").not("access_token", "is", null);
+    .select("company_id, access_token, connection_status").eq("instagram_account_id", instagramId);
   if (accountError) throw accountError;
-  if (!accounts?.length) return;
+  if (!accounts?.length) {
+    console.info("Instagram: comentário recebido sem conta conectada correspondente.");
+    return;
+  }
+
+  const companyIds = [...new Set(accounts.map((account) => account.company_id))];
+  const logRows = companyIds.map((companyId) => ({
+    company_id: companyId, account_id: instagramId, comment_id: commentId, media_id: mediaId, status: "received",
+  }));
+  const { error: logError } = await db.from("instagram_comment_logs")
+    .upsert(logRows, { onConflict: "company_id,account_id,comment_id", ignoreDuplicates: true });
+  if (logError) console.error("Instagram: não foi possível registrar o comentário.", logError.code);
+
+  const record = async (companyId: string, status: string, detail: string | null, workflowId?: string, executionId?: string) => {
+    const { error } = await db.from("instagram_comment_logs")
+      .update({ status, detail, workflow_id: workflowId, execution_id: executionId, updated_at: new Date().toISOString() })
+      .eq("company_id", companyId).eq("account_id", instagramId).eq("comment_id", commentId)
+      .in("status", status === "sent" || status === "error" ? ["received", "matched"] : ["received", "ignored"]);
+    if (error) console.error("Instagram: não foi possível atualizar o log do comentário.", error.code);
+  };
+
+  if (value?.from?.id === instagramId) {
+    await Promise.all(companyIds.map((id) => record(id, "ignored", "Comentário da própria conta.")));
+    return;
+  }
+  const reasons = new Map(companyIds.map((id) => [id, "Nenhum gatilho ativo corresponde à conta, publicação e palavra-chave."]));
 
   const { data: workflows, error: workflowError } = await db.from("message_sequences")
     .select("id, user_id, company_id, group_campaign_id, sequence_nodes(id, node_type, config), sequence_connections(source_node_id, target_node_id, condition_path)")
     .in("company_id", accounts.map((account) => account.company_id))
     .eq("active", true).order("id");
-  if (workflowError) throw workflowError;
+  if (workflowError) {
+    await Promise.all(companyIds.map((id) => record(id, "error", "Falha ao consultar os workflows ativos.")));
+    throw workflowError;
+  }
 
   for (const workflow of workflows ?? []) {
     const account = accounts.find((item) => item.company_id === workflow.company_id);
-    if (!account?.access_token) continue;
+    if (!account?.access_token || account.connection_status !== "CONNECTED") {
+      reasons.set(workflow.company_id, "A conta do Instagram está desconectada ou sem autorização.");
+      continue;
+    }
     const nodes = asArray(workflow.sequence_nodes);
     const connections = asArray(workflow.sequence_connections);
     for (const root of nodes.filter((node) => node.node_type === "trigger")) {
@@ -63,10 +93,15 @@ async function processComment(db: ReturnType<typeof createClient>, instagramId: 
         const target = outgoing.length === 1
           ? nodes.find((node) => node.id === outgoing[0].target_node_id)
           : undefined;
-        if (target?.node_type !== "instagram_message") continue;
-        if (connections.some((edge) => edge.source_node_id === target.id)) continue;
+        if (target?.node_type !== "instagram_message" || connections.some((edge) => edge.source_node_id === target.id)) {
+          reasons.set(workflow.company_id, "Conecte o gatilho diretamente a um único nó Enviar mensagem, sem etapas depois dele.");
+          continue;
+        }
         const message = typeof target.config?.message === "string" ? target.config.message.trim() : "";
-        if (!message) continue;
+        if (!message) {
+          reasons.set(workflow.company_id, "O nó Enviar mensagem está sem texto.");
+          continue;
+        }
 
         const executionId = await executionIdFor(instagramId, commentId);
         const startedAt = new Date().toISOString();
@@ -81,8 +116,15 @@ async function processComment(db: ReturnType<typeof createClient>, instagramId: 
           trigger_payload: { instagramAccountId: instagramId, mediaId, commentId, triggerId: trigger.id },
           started_at: startedAt,
         });
-        if (claimError?.code === "23505") return;
-        if (claimError) throw claimError;
+        if (claimError?.code === "23505") {
+          await record(workflow.company_id, "duplicate", "Este comentário já foi processado.", workflow.id, executionId);
+          return;
+        }
+        if (claimError) {
+          await record(workflow.company_id, "error", "Não foi possível registrar a execução do workflow.", workflow.id);
+          throw claimError;
+        }
+        await record(workflow.company_id, "matched", "Workflow encontrado. Enviando resposta privada.", workflow.id, executionId);
 
         let failure: string | null = null;
         let messageId: string | null = null;
@@ -115,11 +157,13 @@ async function processComment(db: ReturnType<typeof createClient>, instagramId: 
           output: messageId ? { messageId } : null,
           error: failure ? { message: failure } : null,
         });
+        await record(workflow.company_id, failure ? "error" : "sent", failure, workflow.id, executionId);
         if (updateError || nodeError) console.error("Instagram: falha ao salvar o resultado da execução.");
         return;
       }
     }
   }
+  await Promise.all([...reasons].map(([id, reason]) => record(id, "ignored", reason)));
 }
 
 Deno.serve(async (req) => {
