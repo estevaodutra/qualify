@@ -1,3 +1,4 @@
+import { Check, ExternalLink, ImageIcon, Play } from "lucide-react";
 import { useState } from "react";
 import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import { Link } from "react-router-dom";
@@ -6,11 +7,13 @@ import { Input } from "@/components/ui/input";
 import { supabase } from "@/integrations/supabase/client";
 import { useCompany } from "@/contexts/CompanyContext";
 import { criafyService } from "@/services/criafy/criafyService";
+import type { InstagramPost } from "@/types/criafy";
 import type { TriggerConfigComponentProps } from "../types";
 
 function postPath(link: string): string {
   try {
     const url = new URL(link.trim());
+    if (url.protocol !== "https:") return "";
     if (!["instagram.com", "www.instagram.com", "m.instagram.com"].includes(url.hostname)) return "";
     return url.pathname.match(/^\/(?:p|reel|reels|tv)\/([\w-]+)\/?$/)?.[1] ?? "";
   } catch {
@@ -18,9 +21,33 @@ function postPath(link: string): string {
   }
 }
 
+function InstagramPostPreview({ post }: { post: InstagramPost }) {
+  const isVideo = post.media_type === "VIDEO";
+  const firstChild = post.children?.data[0];
+  const image = post.thumbnail_url || (isVideo ? undefined : post.media_url) ||
+    firstChild?.thumbnail_url || (firstChild?.media_type === "IMAGE" ? firstChild.media_url : undefined);
+
+  return (
+    <div className="relative flex aspect-square items-center justify-center overflow-hidden rounded-md bg-muted text-muted-foreground">
+      {image ? <img src={image} alt="" loading="lazy" className="h-full w-full object-cover" />
+        : isVideo && post.media_url
+          ? <video src={post.media_url} preload="metadata" muted playsInline className="h-full w-full object-cover" aria-hidden="true" />
+          : <ImageIcon className="h-6 w-6" aria-hidden="true" />}
+      {isVideo && <Play className="absolute right-1 top-1 h-5 w-5 rounded bg-black/75 p-1 text-white" aria-hidden="true" />}
+    </div>
+  );
+}
+
+function postDescription(post: InstagramPost) {
+  const type = post.media_type === "VIDEO" ? "Vídeo" : post.media_type === "CAROUSEL_ALBUM" ? "Carrossel" : "Foto";
+  const date = new Date(post.timestamp);
+  return Number.isNaN(+date) ? type : `${type} · ${date.toLocaleDateString("pt-BR")}`;
+}
+
 export function InstagramCommentConfig({ config, onChange }: TriggerConfigComponentProps) {
   const { activeCompanyId } = useCompany();
   const [link, setLink] = useState("");
+  const [showPosts, setShowPosts] = useState(false);
   const accountId = String(config.instagramAccountId ?? "");
   const mediaId = String(config.mediaId ?? "");
   const accounts = useQuery({
@@ -45,8 +72,12 @@ export function InstagramCommentConfig({ config, onChange }: TriggerConfigCompon
     getNextPageParam: (page) => page.paging?.next ? page.paging.cursors?.after : undefined,
   });
   const shortcode = postPath(link);
-  const posts = feed.data?.pages.flatMap((page) => page.posts).filter((post) =>
-    !link.trim() || (shortcode && postPath(post.permalink ?? "") === shortcode)) ?? [];
+  const loadedPosts = [...new Map(feed.data?.pages.flatMap((page) => page.posts)
+    .map((post) => [post.id, post] as const)).values()];
+  const selectedPost = loadedPosts.find((post) => post.id === mediaId);
+  const posts = loadedPosts.filter((post) =>
+    !link.trim() || (shortcode && postPath(post.permalink ?? "") === shortcode));
+  const postListOpen = showPosts || Boolean(link.trim());
 
   return (
     <div className="space-y-4 rounded-xl border p-4">
@@ -57,6 +88,7 @@ export function InstagramCommentConfig({ config, onChange }: TriggerConfigCompon
           value={accountId}
           onChange={(event) => {
             setLink("");
+            setShowPosts(true);
             onChange({ ...config, instagramAccountId: event.target.value, mediaId: "" });
           }}
         >
@@ -76,32 +108,75 @@ export function InstagramCommentConfig({ config, onChange }: TriggerConfigCompon
         <Input type="url" placeholder="https://www.instagram.com/p/..." value={link}
           disabled={!account} onChange={(event) => setLink(event.target.value)} />
       </label>
-      <label className="block space-y-1">
-        <span>Publicação</span>
-        <select className="w-full rounded-md border bg-background p-2" disabled={!account}
-          value={posts.some((post) => post.id === mediaId) ? mediaId : ""}
-          onChange={(event) => onChange({ ...config, mediaId: event.target.value })}>
-          <option value="">{feed.isFetching ? "Carregando publicações…" : "Selecione uma publicação"}</option>
-          {posts.map((post) => (
-            <option key={post.id} value={post.id}>
-              {(post.caption?.trim().replace(/\s+/g, " ").slice(0, 72) || "Publicação sem legenda")}
-              {" · "}{new Date(post.timestamp).toLocaleDateString("pt-BR")}
-            </option>
-          ))}
-        </select>
-      </label>
-      {mediaId && !posts.some((post) => post.id === mediaId) && (
-        <p className="text-sm text-muted-foreground">Este gatilho tem uma publicação salva. Selecione outra para substituí-la.</p>
-      )}
-      {feed.isError && <p role="alert">Não foi possível carregar as publicações desta conta.</p>}
-      {link.trim() && !shortcode && <p role="alert">Cole um link de publicação ou Reel do Instagram.</p>}
-      {shortcode && !feed.isFetching && !feed.isError && posts.length === 0 && (
-        <p className="text-sm text-muted-foreground">Link não encontrado nas publicações carregadas desta conta.</p>
-      )}
-      {feed.hasNextPage && (
-        <Button type="button" variant="outline" disabled={feed.isFetching}
-          onClick={() => void feed.fetchNextPage()}>Carregar mais publicações</Button>
-      )}
+      <div className="space-y-2">
+        <p className="text-sm font-medium">Publicação</p>
+        {selectedPost && (
+          <div className="flex items-center gap-3 rounded-md border p-2">
+            <div className="w-16 shrink-0"><InstagramPostPreview post={selectedPost} /></div>
+            <div className="min-w-0 space-y-1">
+              <p className="line-clamp-2 text-sm font-medium">{selectedPost.caption?.trim() || "Publicação sem legenda"}</p>
+              <p className="text-xs text-muted-foreground">{postDescription(selectedPost)}</p>
+              {selectedPost.permalink && postPath(selectedPost.permalink) && (
+                <a className="inline-flex items-center gap-1 text-xs underline" href={selectedPost.permalink}
+                  target="_blank" rel="noopener noreferrer">
+                  Abrir no Instagram <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                </a>
+              )}
+            </div>
+          </div>
+        )}
+        {mediaId && !selectedPost && !feed.isFetching && (
+          <p className="text-sm text-muted-foreground">Há uma publicação salva. Carregue mais publicações para localizá-la.</p>
+        )}
+        <Button type="button" variant="outline" disabled={!account} aria-expanded={postListOpen}
+          onClick={() => { if (postListOpen) setLink(""); setShowPosts(!postListOpen); }}>
+          {postListOpen ? "Ocultar publicações" : mediaId ? "Trocar publicação" : "Ver publicações"}
+        </Button>
+        {postListOpen && account && (
+          <div className="space-y-2">
+            {feed.isFetching && <p role="status" className="text-sm text-muted-foreground">Carregando publicações…</p>}
+            {feed.isError && <p role="alert">Não foi possível carregar as publicações desta conta.</p>}
+            {link.trim() && !shortcode && <p role="alert">Cole um link de publicação ou Reel do Instagram.</p>}
+            {!feed.isFetching && !feed.isError && posts.length === 0 && (!link.trim() || shortcode) && (
+              <p className="text-sm text-muted-foreground">
+                {shortcode ? "Link não encontrado nas publicações carregadas desta conta." : "Nenhuma publicação disponível."}
+              </p>
+            )}
+            {posts.length > 0 && (
+              <ul className="grid max-h-80 grid-cols-2 gap-2 overflow-y-auto pr-1" aria-label="Publicações do Instagram">
+                {posts.map((post) => (
+                  <li key={post.id} className="min-w-0 rounded-md border p-1.5">
+                    <button type="button" aria-pressed={post.id === mediaId}
+                      className="w-full rounded-md text-left focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary"
+                      onClick={() => {
+                        onChange({ ...config, mediaId: post.id });
+                        setLink("");
+                        setShowPosts(false);
+                      }}>
+                      <InstagramPostPreview post={post} />
+                      <span className="mt-1 block truncate text-xs font-medium">{post.caption?.trim() || "Sem legenda"}</span>
+                      <span className="flex items-center gap-1 text-xs text-muted-foreground">
+                        {post.id === mediaId && <Check className="h-3 w-3 shrink-0" aria-label="Selecionada" />}
+                        {postDescription(post)}
+                      </span>
+                    </button>
+                    {post.permalink && postPath(post.permalink) && (
+                      <a className="mt-1 inline-flex items-center gap-1 text-xs underline" href={post.permalink}
+                        target="_blank" rel="noopener noreferrer">
+                        Ver no Instagram <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                      </a>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            )}
+            {feed.hasNextPage && (
+              <Button type="button" variant="outline" disabled={feed.isFetching}
+                onClick={() => void feed.fetchNextPage()}>Carregar mais publicações</Button>
+            )}
+          </div>
+        )}
+      </div>
       <label className="block space-y-1">
         <span>Palavra-chave (opcional)</span>
         <Input placeholder="Ex.: QUERO" value={String(config.keyword ?? "")}
