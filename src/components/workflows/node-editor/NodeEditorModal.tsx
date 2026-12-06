@@ -166,6 +166,13 @@ export function NodeEditorModal({
     if (!currentNodeId) return;
 
     if (node?.nodeType === "trigger" && activeTrigger) {
+      if (activeTrigger.type === "instagram_comment") {
+        const errors = getTriggerDefinition(activeTrigger.type)?.validate(localConfig) ?? [];
+        if (errors.length > 0) {
+          toast.error(errors.join(" "));
+          return;
+        }
+      }
       const currentTriggers = (node.config.triggers as any[]) || [];
       const updatedTriggers = currentTriggers.map(t => 
         t.id === activeTrigger.id ? { ...t, config: localConfig } : t
@@ -644,6 +651,38 @@ export function NodeEditorModal({
                         <div className="text-[10px] text-muted-foreground mb-2">
                           Configuração do gatilho
                         </div>
+
+                        {selectorValue === "instagram_comment" && (
+                          <div className="space-y-4 rounded-xl border p-4">
+                            <label className="block space-y-1">
+                              <span>ID da conta do Instagram</span>
+                              <Input
+                                inputMode="numeric"
+                                value={String(triggerConfig.instagramAccountId ?? "")}
+                                onChange={(event) => handleTriggerConfigChange({ ...triggerConfig, instagramAccountId: event.target.value })}
+                              />
+                            </label>
+                            <label className="block space-y-1">
+                              <span>ID da publicação</span>
+                              <Input
+                                inputMode="numeric"
+                                value={String(triggerConfig.mediaId ?? "")}
+                                onChange={(event) => handleTriggerConfigChange({ ...triggerConfig, mediaId: event.target.value })}
+                              />
+                            </label>
+                            <label className="block space-y-1">
+                              <span>Palavra-chave (opcional)</span>
+                              <Input
+                                placeholder="Ex.: QUERO"
+                                value={String(triggerConfig.keyword ?? "")}
+                                onChange={(event) => handleTriggerConfigChange({ ...triggerConfig, keyword: event.target.value })}
+                              />
+                            </label>
+                            <p className="text-xs text-muted-foreground">
+                              Com palavra-chave, o texto completo do comentário deve corresponder, independentemente de maiúsculas. O disparo automático depende da integração do webhook com o workflow.
+                            </p>
+                          </div>
+                        )}
 
                         {selectorValue === "webhook" && (
                           <WebhookFieldMappings
