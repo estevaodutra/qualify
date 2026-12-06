@@ -50,9 +50,9 @@ async function getInstagramCredentials(adminClient?: any) {
     }
   }
 
-  // 2. Fallbacks: variáveis de ambiente ou App ID padrão do Criafy
+  // 2. Fallbacks: variáveis de ambiente
   if (!appId) {
-    appId = Deno.env.get("META_APP_ID") || Deno.env.get("INSTAGRAM_APP_ID") || "1601939487668355";
+    appId = Deno.env.get("META_APP_ID") || Deno.env.get("INSTAGRAM_APP_ID");
   }
   if (!appSecret) {
     appSecret = Deno.env.get("META_APP_SECRET") || Deno.env.get("INSTAGRAM_APP_SECRET");
@@ -65,6 +65,23 @@ async function getInstagramCredentials(adminClient?: any) {
   }
 
   return { appId, appSecret };
+}
+
+const QUALIFY_INSTAGRAM_APP_ID = "1765794647815993";
+const QUALIFY_INSTAGRAM_CONFIG_ID = "1171764308576706";
+const QUALIFY_INSTAGRAM_REDIRECT = "https://qualifys.app/integrations/instagram/callback";
+
+async function getQualifyInstagramCredentials(adminClient: ReturnType<typeof createClient>) {
+  const { data, error } = await adminClient.from("platform_settings")
+    .select("key, value")
+    .in("key", ["meta_app_id", "instagram_app_secret"]);
+  if (error) throw new Error("Não foi possível carregar a configuração do Instagram.");
+  const appId = data?.find((entry) => entry.key === "meta_app_id")?.value;
+  const appSecret = data?.find((entry) => entry.key === "instagram_app_secret")?.value;
+  if (appId !== QUALIFY_INSTAGRAM_APP_ID || typeof appSecret !== "string" || !appSecret.trim()) {
+    throw new Error("Configure o App ID e o App Secret do novo app da Qualify no Super Admin.");
+  }
+  return { appId, appSecret: appSecret.trim() };
 }
 
 Deno.serve(async (req) => {
@@ -96,6 +113,20 @@ Deno.serve(async (req) => {
     const body = await req.json();
     const { action, companyId, accountId, code, state, redirectUri } = body;
 
+    if (["list-all-accounts", "save-meta-secret", "get-meta-secret-status"].includes(action) &&
+        !user.isServiceRole) {
+      const { data: profile } = await adminClient.from("profiles").select("role").eq("id", user.id).maybeSingle();
+      if (profile?.role !== "superadmin") return jsonResponse({ error: "Forbidden" }, 403);
+    }
+
+    if (["check-token-status", "disconnect-account"].includes(action) && !user.isServiceRole) {
+      const { data: account } = await userClient.from("criafy_instagram_accounts").select("id").eq("id", accountId).maybeSingle();
+      if (!account) {
+        const { data: profile } = await adminClient.from("profiles").select("role").eq("id", user.id).maybeSingle();
+        if (profile?.role !== "superadmin") return jsonResponse({ error: "Forbidden" }, 403);
+      }
+    }
+
     if (companyId && !user.isServiceRole) {
       const { data: member } = await adminClient
         .from("company_members")
@@ -123,34 +154,31 @@ Deno.serve(async (req) => {
     if (action === "get-auth-url") {
       if (!companyId || !redirectUri) throw new Error("CompanyId and redirectUri are required");
 
-      const { appId, appSecret } = await getInstagramCredentials(adminClient);
+      const { appId, appSecret } = await getQualifyInstagramCredentials(adminClient);
       const stateSecret = Deno.env.get("CRIAFY_OAUTH_STATE_SECRET") || appSecret;
 
       const cleanRedirectUri = String(redirectUri).split("#")[0].trim();
+      if (cleanRedirectUri !== QUALIFY_INSTAGRAM_REDIRECT) {
+        throw new Error("URL de retorno do Instagram inválida.");
+      }
 
       const signedState = await createCriafyOAuthState(
         { companyId, userId: user.id, redirectUri: cleanRedirectUri, provider: "INSTAGRAM" },
         stateSecret
       );
 
-      // Permissões oficiais da Meta Graph API para BM, Páginas e Instagram
-      const scopes = [
-        "pages_show_list",
-        "pages_read_engagement",
-        "pages_manage_posts",
-        "instagram_basic",
-        "instagram_content_publish",
-        "instagram_manage_comments",
-        "instagram_manage_messages",
-        "business_management",
-      ].join(",");
-
-      // Força a Meta a exibir a seleção de BM, Páginas e Instagram e usa a Configuração do App Criafy
-      const extras = JSON.stringify({ setup: { channel: "IG_API_ONBOARDING" } });
-      const configId = "1664969248374748";
-      const authUrl = `https://www.facebook.com/v21.0/dialog/oauth?client_id=${appId}&redirect_uri=${encodeURIComponent(
-        cleanRedirectUri
-      )}&response_type=code&config_id=${configId}&scope=${scopes}&state=${encodeURIComponent(signedState)}&auth_type=rerequest&extras=${encodeURIComponent(extras)}`;
+      const loginUrl = new URL("https://www.facebook.com/dialog/oauth");
+      loginUrl.search = new URLSearchParams({
+        client_id: appId,
+        config_id: QUALIFY_INSTAGRAM_CONFIG_ID,
+        display: "popup",
+        override_default_response_type: "true",
+        redirect_uri: cleanRedirectUri,
+        response_type: "code",
+        state: signedState,
+        prompt: "login",
+      }).toString();
+      const authUrl = loginUrl.toString();
 
       return jsonResponse({ success: true, authUrl, provider: "FACEBOOK_BUSINESS" });
     }
@@ -163,13 +191,16 @@ Deno.serve(async (req) => {
         throw new Error("CompanyId, code, redirectUri and state are required");
       }
 
-      const { appId, appSecret } = await getInstagramCredentials(adminClient);
+      const { appId, appSecret } = await getQualifyInstagramCredentials(adminClient);
       const stateSecret = Deno.env.get("CRIAFY_OAUTH_STATE_SECRET") || appSecret;
 
       // Sanitizar fragmentos anexados pelo Facebook (#_)
       const cleanCode = String(code).split("#")[0].trim();
       const cleanState = String(state).split("#")[0].trim();
       const cleanRedirectUri = String(redirectUri).split("#")[0].trim();
+      if (cleanRedirectUri !== QUALIFY_INSTAGRAM_REDIRECT) {
+        throw new Error("URL de retorno do Instagram inválida.");
+      }
 
       // Validar state criptográfico
       await verifyCriafyOAuthState(cleanState, stateSecret, { companyId, userId: user.id, redirectUri: cleanRedirectUri });
@@ -189,34 +220,23 @@ Deno.serve(async (req) => {
         throw new Error(`Meta OAuth Error: ${tokenData.error.message || JSON.stringify(tokenData.error)}`);
       }
 
-      const shortLivedToken = tokenData.access_token;
-      if (!shortLivedToken) throw new Error("A Meta não retornou o token de acesso do usuário.");
+      const userAccessToken = tokenData.access_token;
+      if (!userAccessToken) throw new Error("A Meta não retornou o token de acesso.");
+      const expiresIn = Number(tokenData.expires_in);
+      const tokenExpiresAt = expiresIn > 0 ? new Date(Date.now() + expiresIn * 1000).toISOString() : null;
 
-      // 2. Estender o token do usuário para 60 dias (Long-Lived Token)
-      const longLivedUrl = `https://graph.facebook.com/v21.0/oauth/access_token?grant_type=fb_exchange_token&client_id=${appId}&client_secret=${appSecret}&fb_exchange_token=${shortLivedToken}`;
-      const longLivedRes = await fetch(longLivedUrl);
-      const longLivedData = await longLivedRes.json();
-
-      const userAccessToken = longLivedData.access_token || shortLivedToken;
-      const expiresInSeconds = Number(longLivedData.expires_in) || 5_184_000;
-      const tokenExpiresAt = new Date(Date.now() + expiresInSeconds * 1000).toISOString();
-
-      // 3. Buscar as Páginas do Facebook autorizadas e suas Contas Profissionais do Instagram
-      const pagesUrl = `https://graph.facebook.com/v21.0/me/accounts?fields=id,name,access_token,instagram_business_account{id,username,name,profile_picture_url},connected_instagram_account{id,username,name,profile_picture_url}&access_token=${userAccessToken}`;
-      const pagesRes = await fetch(pagesUrl);
-      const pagesData = await pagesRes.json();
-
-      if (pagesData.error) {
-        throw new Error(`Erro ao buscar páginas da Meta: ${pagesData.error.message}`);
-      }
+      const pagesUrl = new URL("https://graph.facebook.com/v21.0/me/accounts");
+      pagesUrl.searchParams.set("fields", "id,name,access_token,instagram_business_account{id,username,name,profile_picture_url},connected_instagram_account{id,username,name,profile_picture_url}");
+      const pagesRes = await fetch(pagesUrl, { headers: { Authorization: `Bearer ${userAccessToken}` } });
+      const pagesData = pagesRes.ok ? await pagesRes.json() : { data: [] };
 
       const connectedAccounts = [];
       const foundPages: string[] = [];
       const debugLogs: string[] = [];
 
       // A) Conjunto de alvos conhecidos e descobertos
-      const candidateIgIds = new Set<string>(["17841425123987529", "17841440622064746"]);
-      const candidatePageIds = new Set<string>(["106138787733418", "143754625498802"]);
+      const candidateIgIds = new Set<string>();
+      const candidatePageIds = new Set<string>();
 
       // 1. Inspeciona o token na Meta para extrair os target_ids reais concedidos nos granular_scopes
       try {
@@ -293,22 +313,17 @@ Deno.serve(async (req) => {
           const igUrl = `https://graph.facebook.com/v21.0/${igId}?fields=id,username,name,profile_picture_url&access_token=${userAccessToken}`;
           const igRes = await fetch(igUrl);
           const igData = await igRes.json();
-          debugLogs.push(`candidate_ig_${igId}=${JSON.stringify(igData)}`);
 
           if (igData && igData.id && !igData.error && (igData.username || igData.name)) {
-            const isPercurso = String(igData.username || "").toLowerCase().includes("percurso");
-            const fallbackPageId = isPercurso ? "106138787733418" : "143754625498802";
-            const fallbackPageName = isPercurso ? "percursodavida" : "Fornecedor Drop Nacional";
 
             const matchedPage = (pagesData.data || []).find(
               (p: any) =>
                 p.instagram_business_account?.id === igData.id ||
-                p.connected_instagram_account?.id === igData.id ||
-                (isPercurso && p.name?.toLowerCase().includes("percurso"))
+                p.connected_instagram_account?.id === igData.id
             );
 
-            const pageId = matchedPage?.id || fallbackPageId;
-            const pageName = matchedPage?.name || fallbackPageName;
+            const pageId = matchedPage?.id ?? null;
+            const pageName = matchedPage?.name ?? null;
             const accountToken = matchedPage?.access_token || userAccessToken;
 
             const { data: inserted, error: insertErr } = await adminClient
@@ -326,7 +341,7 @@ Deno.serve(async (req) => {
                   token_expires_at: tokenExpiresAt,
                   connection_status: "CONNECTED",
                   error_message: null,
-                  metadata: { facebook_page_id: String(pageId), page_name: pageName },
+                  metadata: { facebook_page_id: pageId, page_name: pageName },
                   created_by: user.id,
                   updated_at: new Date().toISOString(),
                 },
@@ -342,7 +357,6 @@ Deno.serve(async (req) => {
             }
           }
         } catch (e: any) {
-          debugLogs.push(`candidate_ig_err_${igId}=${e.message}`);
         }
       }
 
@@ -424,7 +438,6 @@ Deno.serve(async (req) => {
           const bmUrl = `https://graph.facebook.com/v21.0/me/businesses?fields=id,name,owned_pages{id,name,access_token,instagram_business_account{id,username,name,profile_picture_url}},client_pages{id,name,access_token,instagram_business_account{id,username,name,profile_picture_url}},owned_instagram_business_accounts{id,username,name,profile_picture_url},instagram_business_accounts{id,username,name,profile_picture_url}&access_token=${userAccessToken}`;
           const bmRes = await fetch(bmUrl);
           const bmData = await bmRes.json();
-          debugLogs.push(`bm_data=${JSON.stringify(bmData)}`);
 
           if (bmData.data && Array.isArray(bmData.data)) {
             for (const bm of bmData.data) {
@@ -535,7 +548,7 @@ Deno.serve(async (req) => {
     if (action === "list-all-accounts") {
       const { data: accounts, error: accError } = await adminClient
         .from("criafy_instagram_accounts")
-        .select("*, company:companies(id, name)")
+        .select("id, company_id, instagram_account_id, instagram_user_id, username, name, profile_picture_url, account_type, token_expires_at, connection_status, error_message, metadata, created_at, updated_at, company:companies(id, name)")
         .order("created_at", { ascending: false });
 
       if (accError) throw new Error(`Falha ao listar contas: ${accError.message}`);
