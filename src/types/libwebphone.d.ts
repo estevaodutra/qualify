@@ -4,6 +4,7 @@
 
 export interface LibwebphoneCall {
   id: string;
+  getId?: () => string;
   isPrimary: () => boolean;
   isInProgress: () => boolean;
   isAnswered: () => boolean;
@@ -50,6 +51,7 @@ export interface LibwebphoneConfig {
   mediaDevices?: {
     videoinput?: { enabled: boolean };
     renderTargets?: string[];
+    detectDeviceChanges?: boolean;
   };
   userAgent: LibwebphoneUserAgentConfig;
 }
@@ -63,8 +65,12 @@ export interface LibwebphoneInstance {
     isConnected: () => boolean;
     register: () => void;
     unregister: () => void;
+    start?: () => void;
+    stop?: () => void;
     renderAddTarget?: (config: any) => void;
   };
+  getMediaDevices?: () => { stopAllStreams?: () => Promise<void> | void } | undefined;
+  getCallList?: () => { switchCall?: (callId?: string) => void } | undefined;
   destroy?: () => void;
 }
 

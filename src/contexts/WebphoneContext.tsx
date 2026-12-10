@@ -162,6 +162,7 @@ export const WebphoneProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           try {
             webphoneRef.current.getUserAgent()?.unregister();
           } catch {}
+          releaseMicrophone(webphoneRef.current);
         }
         setIsPrimaryTab(false);
         setIsOnline(false);
@@ -173,6 +174,8 @@ export const WebphoneProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     return () => {
       channel.close();
     };
+    // releaseMicrophone é estável e declarado mais abaixo; fica fora das dependências de propósito.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [operator?.extension]);
 
 
@@ -183,7 +186,23 @@ export const WebphoneProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     setIsPrimaryTab(true);
   }, []);
 
+  // Libera o microfone que a libwebphone mantém aberto (stream base + streams das chamadas).
+  const releaseMicrophone = useCallback((wp: LibwebphoneInstance | null = webphoneRef.current) => {
+    try {
+      void Promise.resolve(wp?.getMediaDevices?.()?.stopAllStreams?.()).catch(() => {});
+    } catch {}
+  }, []);
+
+  // Encerra uma instância da libwebphone por completo: sem isso, cada reconexão deixava
+  // a instância anterior viva, com o microfone e o WebSocket abertos.
+  const teardownInstance = useCallback((wp: LibwebphoneInstance | null) => {
+    if (!wp) return;
+    releaseMicrophone(wp);
+    try { wp.getUserAgent?.()?.stop?.(); } catch {}
+  }, [releaseMicrophone]);
+
   const cleanupCall = useCallback(() => {
+    releaseMicrophone();
     currentCallRef.current = null;
     activeCallDataRef.current = null;
     setActiveCall(null);
@@ -193,7 +212,7 @@ export const WebphoneProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       timerRef.current = null;
     }
     setStatus(webphoneRef.current?.getUserAgent()?.isRegistered?.() ? "connected" : "disconnected");
-  }, []);
+  }, [releaseMicrophone]);
 
   // 3. Inicializar e Conectar Webphone SIP
   const connectSIP = useCallback(async (): Promise<boolean> => {
@@ -209,6 +228,7 @@ export const WebphoneProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
     const attempt = new Promise<boolean>(async (resolve) => {
       let settled = false;
+      let wpRef: LibwebphoneInstance | null = null;
       let registrationTimeout: any = null;
       let regCheckInterval: any = null;
 
@@ -234,16 +254,14 @@ export const WebphoneProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
         // Reutilizar ou criar instância
         if (webphoneRef.current) {
-          try {
-            webphoneRef.current.getUserAgent()?.stop?.();
-          } catch {}
+          teardownInstance(webphoneRef.current);
           webphoneRef.current = null;
         }
 
         // Timeout de segurança para evitar loop infinito
         registrationTimeout = setTimeout(() => {
           console.warn("[Webphone] Timeout aguardando registro SIP");
-          try { webphoneRef.current?.getUserAgent()?.stop?.(); } catch {}
+          teardownInstance(webphoneRef.current ?? wpRef);
           webphoneRef.current = null;
           setStatus("error");
           setIsOnline(false);
@@ -259,6 +277,9 @@ export const WebphoneProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           mediaDevices: {
             videoinput: { enabled: false },
             renderTargets: [],
+            // Com isso ligado, qualquer troca de dispositivo (fone Bluetooth, USB, aba nova)
+            // fazia a libwebphone reabrir o microfone e deixá-lo aberto fora de chamadas.
+            detectDeviceChanges: false,
           },
           userAgent: {
             renderTargets: [],
@@ -282,6 +303,7 @@ export const WebphoneProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           },
         });
 
+        wpRef = wp;
         const ua = wp.getUserAgent?.();
 
         const onRegistered = () => {
@@ -356,24 +378,33 @@ export const WebphoneProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
         // AUTO-ATENDIMENTO DA API4COM
         wp.on("call.created", (lwp: any, call: LibwebphoneCall) => {
-          console.log("[Webphone] call.created recebida");
+          let customHeaders: Record<string, string> = {};
+          try { customHeaders = call.getCustomHeaders?.() || {}; } catch {}
+          // O nome do header pode chegar com outra capitalização; a comparação ignora maiúsculas.
+          const isApi4Call = Object.entries(customHeaders).some(([name, value]) =>
+            name.toLowerCase() === "x-api4comintegratedcall" && String(value).trim().toLowerCase() === "true");
+          // Uma ligação disparada por esta aba (dial em andamento) é sempre a perna do próprio ramal.
+          const expectingDial = Boolean(activeCallDataRef.current) && !currentCallRef.current;
+          console.log("[Webphone] call.created", { isApi4Call, expectingDial, primary: call.isPrimary(), headers: Object.keys(customHeaders) });
 
+          if (!isApi4Call && !expectingDial) {
+            if (!call.isPrimary()) {
+              console.warn("[Webphone] Chamada secundária rejeitada.");
+              return call.reject();
+            }
+            currentCallRef.current = call;
+            return;
+          }
+
+          // Antes, uma chamada anterior que não terminou direito deixava a nova como "secundária"
+          // e ela era recusada: a API4COM tocava o ramal, o navegador recusava e nada era discado.
           if (!call.isPrimary()) {
-            console.warn("[Webphone] Chamada secundária rejeitada.");
-            return call.reject();
+            try { (lwp?.getCallList?.() ?? wp.getCallList?.())?.switchCall?.(call.getId?.()); } catch {}
           }
-
           currentCallRef.current = call;
-
-          const customHeaders = call.getCustomHeaders?.() || {};
-          const isApi4Call = customHeaders["X-Api4comintegratedcall"] === "true";
-
-          if (isApi4Call) {
-            console.log("[Webphone] Header X-Api4comintegratedcall detectado! Auto-atendendo...");
-            call.answer();
-            setStatus("ringing"); // Ramal atendeu, agora aguardando o lead
-          }
-
+          console.log("[Webphone] Ligação da API4COM recebida no ramal. Atendendo automaticamente...");
+          call.answer();
+          setStatus("ringing"); // Ramal atendeu, agora aguardando o lead
         });
 
         // A libwebphone publica o ciclo da chamada no emissor principal.
@@ -406,7 +437,7 @@ export const WebphoneProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     });
     connectingRef.current = attempt;
     try { return await attempt; } finally { connectingRef.current = null; }
-  }, [hasSipConfig, operator, claimPrimaryTab, cleanupCall]);
+  }, [hasSipConfig, operator, claimPrimaryTab, cleanupCall, teardownInstance]);
 
 
   // AUTO-CONNECT SIP: if credentials are available, keep the browser webphone registered.
@@ -435,19 +466,22 @@ export const WebphoneProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
   const disconnectSIP = useCallback(() => {
     intentionalDisconnectRef.current = true;
+    cleanupCall();
     if (webphoneRef.current) {
-      try {
-        const ua = webphoneRef.current.getUserAgent?.();
-        ua?.stop?.();
-        ua?.unregister?.();
-      } catch {}
+      try { webphoneRef.current.getUserAgent?.()?.unregister?.(); } catch {}
+      teardownInstance(webphoneRef.current);
       webphoneRef.current = null;
     }
-    cleanupCall();
     setIsOnline(false);
     setStatus("disconnected");
     setErrorMessage(null);
-  }, [cleanupCall]);
+  }, [cleanupCall, teardownInstance]);
+
+  // Ao sair da Qualify (fechar aba, deslogar), não deixar o ramal nem o microfone presos.
+  useEffect(() => () => {
+    teardownInstance(webphoneRef.current);
+    webphoneRef.current = null;
+  }, [teardownInstance]);
 
   const toggleOnline = useCallback(
     async (forceState?: boolean) => {
@@ -581,7 +615,9 @@ export const WebphoneProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           externalCallId: data.callId,
         }));
 
-        setStatus("ringing");
+        // A perna do ramal pode já ter sido atendida (status "in_call") enquanto a API4COM
+        // respondia; só avança para "ringing" se ainda estiver discando.
+        setStatus((prev) => (prev === "dialing" ? "ringing" : prev));
         return true;
       } catch (err: any) {
         let message = err?.message || "Falha ao discar";

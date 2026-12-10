@@ -194,7 +194,8 @@ Deno.serve(async (req) => {
       if (dialRes.status === 404) friendlyError = "Ramal não encontrado na API4COM. Sincronize novamente.";
       if (dialRes.status === 422) friendlyError = "Número de telefone inválido.";
       if (dialRes.status === 424) {
-        friendlyError = `Webphone do ramal ${operator.extension} não está conectado no navegador. Aguarde o registro SIP conectar.`;
+        // A API4COM só responde depois que o ramal atende; 424 = webphone desconectado OU não atendeu.
+        friendlyError = `O webphone do ramal ${operator.extension} não atendeu a ligação da API4COM. Verifique se o Webphone está online nesta aba e se o microfone está liberado.`;
       }
       if (dialRes.status === 429) friendlyError = "Limite de chamadas por minuto excedido no ramal.";
 
