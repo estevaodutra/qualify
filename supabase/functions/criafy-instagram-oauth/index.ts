@@ -91,7 +91,11 @@ async function subscribeInstagramComments(account: {
 }) {
   if (!account.access_token) return "token_missing";
   const candidates = [
+    // messaging_postbacks: clique no botão "Já segui" do follow-gate. Se a Meta recusar esse campo,
+    // a próxima tentativa assina só os comentários, para não quebrar a resposta a comentários.
+    { id: account.instagram_account_id, fields: "comments,messaging_postbacks", asset: "instagram" },
     { id: account.instagram_account_id, fields: "comments", asset: "instagram" },
+    { id: account.metadata?.facebook_page_id, fields: "feed,messaging_postbacks", asset: "page" },
     { id: account.metadata?.facebook_page_id, fields: "feed", asset: "page" },
   ];
   const results: string[] = [];

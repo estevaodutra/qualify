@@ -23,7 +23,7 @@ export const TRIGGER_DEFINITIONS: Record<string, TriggerDefinition> = {
   instagram_follow: {
     type: "instagram_follow",
     label: "Novo seguidor",
-    description: "Disponível após a Meta habilitar o evento de novo seguidor para a integração.",
+    description: "A Meta não avisa quando alguém começa a seguir. Para mandar mensagem só a quem segue, use um gatilho de comentário e ligue \"Só enviar para quem segue o perfil\" no nó Enviar mensagem.",
     category: "instagram",
     icon: UserPlus,
     color: "bg-pink-600",

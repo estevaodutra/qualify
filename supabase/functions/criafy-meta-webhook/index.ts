@@ -19,8 +19,61 @@ async function verifySignature(body: ArrayBuffer, signature: string | null, secr
   return crypto.subtle.verify("HMAC", key, bytes, body);
 }
 
-async function executionIdFor(accountId: string, commentId: string) {
-  const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`instagram-reply:${accountId}:${commentId}`)));
+const FOLLOW_GATE_PREFIX = "qfg:";
+const DEFAULT_FOLLOW_GATE_MESSAGE = "Para receber o conteúdo, siga o nosso perfil e depois toque em \"Já segui\" aqui embaixo. 😉";
+const DEFAULT_FOLLOW_GATE_BUTTON = "Já segui";
+const DEFAULT_NOT_FOLLOWING_MESSAGE = "Ainda não encontramos o seu follow. Siga o perfil e toque em \"Já segui\" de novo.";
+const textOr = (value: unknown, fallback: string) =>
+  typeof value === "string" && value.trim() ? value.trim() : fallback;
+const validUsername = (value: unknown) => {
+  const username = typeof value === "string" ? value.trim().replace(/^@/, "") : "";
+  return /^[a-zA-Z0-9_.]{1,30}$/.test(username) ? username : "";
+};
+
+type MessageButton = { type: "web_url"; title: string; url: string } | { type: "postback"; title: string; payload: string };
+
+function buildInstagramMessage(text: string, buttons: MessageButton[]) {
+  if (!buttons.length) return { text };
+  return {
+    attachment: {
+      type: "template",
+      payload: { template_type: "button", text: text.slice(0, 640), buttons },
+    },
+  };
+}
+
+function followGateMessage(nodeConfig: any, username: string, workflowId: string, nodeId: string, text: string) {
+  const buttons: MessageButton[] = [];
+  if (username) buttons.push({ type: "web_url", title: "Ver perfil", url: `https://www.instagram.com/${username}/` });
+  buttons.push({
+    type: "postback",
+    title: textOr(nodeConfig?.followGateButtonText, DEFAULT_FOLLOW_GATE_BUTTON).slice(0, 20),
+    payload: `${FOLLOW_GATE_PREFIX}${workflowId}:${nodeId}`,
+  });
+  return buildInstagramMessage(text, buttons);
+}
+
+async function sendInstagramMessage(instagramId: string, accessToken: string, recipient: object, message: object) {
+  try {
+    const response = await fetch(`https://graph.facebook.com/v27.0/${instagramId}/messages`, {
+      method: "POST",
+      headers: { ...headers, Authorization: `Bearer ${accessToken}` },
+      body: JSON.stringify({ recipient, message }),
+      signal: AbortSignal.timeout(8000),
+    });
+    const result = await response.json();
+    if (!response.ok || typeof result.message_id !== "string") {
+      const metaCode = Number(result.error?.code);
+      return { failure: `A Meta não confirmou o envio da mensagem (HTTP ${response.status}${metaCode > 0 ? `, código ${metaCode}` : ""}).`, messageId: null };
+    }
+    return { failure: null, messageId: result.message_id as string };
+  } catch {
+    return { failure: "Não foi possível confirmar o envio com a Meta.", messageId: null };
+  }
+}
+
+async function executionIdFor(accountId: string, commentId: string, scope = "instagram-reply") {
+  const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`${scope}:${accountId}:${commentId}`)));
   hash[6] = (hash[6] & 15) | 128;
   hash[8] = (hash[8] & 63) | 128;
   const hex = Array.from(hash.slice(0, 16), (byte) => byte.toString(16).padStart(2, "0")).join("");
@@ -109,7 +162,7 @@ async function processComment(db: ReturnType<typeof createClient>, instagramId: 
         if (trigger.type !== "instagram_comment" ||
             String(config.instagramAccountId).trim() !== instagramId ||
             String(config.mediaId).trim() !== mediaId ||
-            (keyword && keyword !== normalize(value.text))) continue;
+            (keyword && !normalize(value.text).includes(keyword))) continue;
 
         const outgoing = connections.filter((edge) =>
           edge.source_node_id === root.id && edge.condition_path === trigger.id);
@@ -126,22 +179,20 @@ async function processComment(db: ReturnType<typeof createClient>, instagramId: 
           continue;
         }
 
+        const requireFollow = target.config?.requireFollow === true;
         const includeProfileButton = target.config?.includeProfileButton === true;
-        const username = typeof account.username === "string" ? account.username.trim().replace(/^@/, "") : "";
-        if (includeProfileButton && !/^[a-zA-Z0-9_.]{1,30}$/.test(username)) {
+        const username = validUsername(account.username);
+        if ((includeProfileButton || requireFollow) && !username) {
           reasons.set(workflow.company_id, "Reconecte o Instagram para obter o nome de usuário do perfil.");
           continue;
         }
-        const instagramMessage = includeProfileButton ? {
-          attachment: {
-            type: "template",
-            payload: {
-              template_type: "button",
-              text: message,
-              buttons: [{ type: "web_url", title: "Ver perfil", url: `https://www.instagram.com/${username}/` }],
-            },
-          },
-        } : { text: message };
+        // Com o follow-gate ligado, a resposta ao comentário pede para seguir e traz o botão "Já segui".
+        // O conteúdo da mensagem só é enviado depois, em processFollowGatePostback, se a pessoa seguir.
+        const instagramMessage = requireFollow
+          ? followGateMessage(target.config, username, workflow.id, target.id,
+              textOr(target.config?.followGateMessage, DEFAULT_FOLLOW_GATE_MESSAGE))
+          : buildInstagramMessage(message, includeProfileButton
+              ? [{ type: "web_url", title: "Ver perfil", url: `https://www.instagram.com/${username}/` }] : []);
 
         const executionId = await executionIdFor(instagramId, commentId);
         const startedAt = new Date().toISOString();
@@ -185,25 +236,8 @@ async function processComment(db: ReturnType<typeof createClient>, instagramId: 
         }
         await record(workflow.company_id, "matched", "Workflow encontrado. Enviando resposta privada.", workflow.id, executionId);
 
-        let failure: string | null = null;
-        let messageId: string | null = null;
-        try {
-          const response = await fetch(`https://graph.facebook.com/v27.0/${instagramId}/messages`, {
-            method: "POST",
-            headers: { ...headers, Authorization: `Bearer ${account.access_token}` },
-            body: JSON.stringify({ recipient: { comment_id: commentId }, message: instagramMessage }),
-            signal: AbortSignal.timeout(8000),
-          });
-          const result = await response.json();
-          if (!response.ok || typeof result.message_id !== "string") {
-            const metaCode = Number(result.error?.code);
-            failure = `A Meta não confirmou a resposta privada (HTTP ${response.status}${metaCode > 0 ? `, código ${metaCode}` : ""}).`;
-          } else {
-            messageId = result.message_id;
-          }
-        } catch {
-          failure = "Não foi possível confirmar o envio com a Meta.";
-        }
+        const { failure, messageId } = await sendInstagramMessage(
+          instagramId, account.access_token, { comment_id: commentId }, instagramMessage);
 
         const finishedAt = new Date().toISOString();
         const status = failure ? "error" : "success";
@@ -213,16 +247,107 @@ async function processComment(db: ReturnType<typeof createClient>, instagramId: 
         const { error: nodeError } = await db.from("workflow_node_executions").insert({
           execution_id: executionId, user_id: workflow.user_id, node_id: target.id,
           node_type: "instagram_message", status, started_at: startedAt, finished_at: finishedAt,
-          output: messageId ? { messageId } : null,
+          output: messageId ? { messageId, ...(requireFollow ? { followGate: "requested" } : {}) } : null,
           error: failure ? { message: failure } : null,
         });
-        await record(workflow.company_id, failure ? "error" : "sent", failure, workflow.id, executionId);
+        await record(workflow.company_id, failure ? "error" : "sent",
+          failure ?? (requireFollow ? "Pedido para seguir enviado. O conteúdo sai quando a pessoa tocar no botão e estiver seguindo." : null),
+          workflow.id, executionId);
         if (updateError || nodeError) console.error("Instagram: falha ao salvar o resultado da execução.");
         return;
       }
     }
   }
   await Promise.all([...reasons].map(([id, reason]) => record(id, "ignored", reason)));
+}
+
+// Clique no botão "Já segui" do follow-gate: confere se a pessoa segue a conta e, se seguir,
+// envia o conteúdo do nó "Enviar mensagem". Se não seguir, reenvia o pedido com o botão.
+async function processFollowGatePostback(db: ReturnType<typeof createClient>, instagramId: string, event: any) {
+  const payload = event?.postback?.payload;
+  const senderId = event?.sender?.id;
+  const postbackId = event?.postback?.mid;
+  if (typeof payload !== "string" || !payload.startsWith(FOLLOW_GATE_PREFIX)) return;
+  if (!numericId(senderId) || senderId === instagramId || typeof postbackId !== "string" || !postbackId) return;
+  const [workflowId, nodeId] = payload.slice(FOLLOW_GATE_PREFIX.length).split(":");
+  if (!/^[\da-f-]{36}$/i.test(workflowId ?? "") || !nodeId) return;
+
+  const { data: workflow, error: workflowError } = await db.from("message_sequences")
+    .select("id, user_id, company_id, group_campaign_id, active").eq("id", workflowId).maybeSingle();
+  if (workflowError) throw workflowError;
+  if (!workflow?.active) return;
+  const { data: node, error: nodeError } = await db.from("sequence_nodes")
+    .select("id, node_type, config").eq("id", nodeId).eq("sequence_id", workflow.id).maybeSingle();
+  if (nodeError) throw nodeError;
+  if (node?.node_type !== "instagram_message" || node.config?.requireFollow !== true) return;
+  const message = typeof node.config?.message === "string" ? node.config.message.trim() : "";
+  if (!message) return;
+
+  const { data: account, error: accountError } = await db.from("criafy_instagram_accounts")
+    .select("access_token, connection_status, username")
+    .eq("instagram_account_id", instagramId).eq("company_id", workflow.company_id).maybeSingle();
+  if (accountError) throw accountError;
+  if (!account?.access_token || account.connection_status !== "CONNECTED") return;
+
+  // A Meta reenvia o mesmo evento quando não recebe 200 a tempo: o id derivado do postback evita mensagem duplicada.
+  const executionId = await executionIdFor(instagramId, postbackId, "instagram-follow-gate");
+  const startedAt = new Date().toISOString();
+  const { error: claimError } = await db.from("workflow_executions").insert({
+    id: executionId,
+    user_id: workflow.user_id,
+    campaign_id: workflow.group_campaign_id ?? workflow.id,
+    sequence_id: workflow.id,
+    sequence_type: "message",
+    status: "running",
+    trigger_type: "instagram_comment",
+    trigger_payload: { instagramAccountId: instagramId, senderId, followGate: true },
+    started_at: startedAt,
+  });
+  if (claimError?.code === "23505") return;
+  if (claimError) throw claimError;
+
+  let follows: boolean | null = null;
+  try {
+    const url = new URL(`https://graph.facebook.com/v27.0/${senderId}`);
+    url.searchParams.set("fields", "is_user_follow_business");
+    const response = await fetch(url, {
+      headers: { Authorization: `Bearer ${account.access_token}` },
+      signal: AbortSignal.timeout(8000),
+    });
+    const result = await response.json();
+    if (response.ok && typeof result.is_user_follow_business === "boolean") follows = result.is_user_follow_business;
+  } catch {
+    follows = null;
+  }
+
+  const username = validUsername(account.username);
+  let outcome: string;
+  let instagramMessage: object;
+  if (follows === true) {
+    outcome = "follow_confirmed";
+    instagramMessage = buildInstagramMessage(message, node.config?.includeProfileButton === true && username
+      ? [{ type: "web_url", title: "Ver perfil", url: `https://www.instagram.com/${username}/` }] : []);
+  } else {
+    outcome = follows === false ? "not_following" : "follow_check_failed";
+    instagramMessage = followGateMessage(node.config, username, workflow.id, node.id,
+      textOr(node.config?.notFollowingMessage, DEFAULT_NOT_FOLLOWING_MESSAGE));
+  }
+  const { failure, messageId } = await sendInstagramMessage(
+    instagramId, account.access_token, { id: senderId }, instagramMessage);
+
+  const finishedAt = new Date().toISOString();
+  const status = failure ? "error" : "success";
+  const errorMessage = failure ?? (follows === null ? "Não foi possível confirmar se a pessoa segue o perfil; o pedido foi reenviado." : null);
+  const { error: updateError } = await db.from("workflow_executions").update({
+    status, error_message: errorMessage, finished_at: finishedAt,
+  }).eq("id", executionId);
+  const { error: nodeExecError } = await db.from("workflow_node_executions").insert({
+    execution_id: executionId, user_id: workflow.user_id, node_id: node.id,
+    node_type: "instagram_message", status, started_at: startedAt, finished_at: finishedAt,
+    output: messageId ? { messageId, followGate: outcome } : { followGate: outcome },
+    error: failure ? { message: failure } : null,
+  });
+  if (updateError || nodeExecError) console.error("Instagram: falha ao salvar o resultado do follow-gate.");
 }
 
 async function replayComment(req: Request) {
@@ -323,6 +448,9 @@ Deno.serve(async (req) => {
         if (!numericId(entry?.id)) continue;
         for (const change of asArray(entry.changes)) {
           if (change?.field === "comments") await processComment(db, entry.id, change.value);
+        }
+        for (const event of asArray(entry.messaging)) {
+          if (event?.postback) await processFollowGatePostback(db, entry.id, event);
         }
       }
     }

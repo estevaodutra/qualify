@@ -1,3 +1,4 @@
+import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
@@ -63,6 +64,59 @@ export function NodeParametersPanel({
               Abre o perfil da conta que recebeu o comentário. A pessoa pode seguir pelo Instagram.
             </p>
           )}
+
+          <div className="mt-4 space-y-3 rounded-xl border border-pink-100 bg-pink-50/40 p-3">
+            <div className="flex items-center gap-2">
+              <Switch
+                id="instagram-require-follow"
+                checked={node.config.requireFollow === true}
+                onCheckedChange={(requireFollow) => onUpdate({ ...node.config, requireFollow })}
+              />
+              <Label htmlFor="instagram-require-follow">Só enviar para quem segue o perfil</Label>
+            </div>
+            <p className="text-xs text-muted-foreground">
+              A resposta ao comentário pede para a pessoa seguir, com os botões Ver perfil e um botão de confirmação.
+              Quando ela toca no botão, a Qualify confere se ela segue e só então envia a mensagem acima.
+            </p>
+            {node.config.requireFollow === true && (
+              <>
+                <div className="space-y-1.5">
+                  <Label htmlFor="instagram-follow-gate-message">Mensagem pedindo para seguir</Label>
+                  <Textarea
+                    id="instagram-follow-gate-message"
+                    placeholder={'Para receber o conteúdo, siga o nosso perfil e depois toque em "Já segui" aqui embaixo. 😉'}
+                    value={String(node.config.followGateMessage ?? "")}
+                    onChange={(event) => onUpdate({ ...node.config, followGateMessage: event.target.value })}
+                    rows={3}
+                    maxLength={640}
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <Label htmlFor="instagram-follow-gate-button">Texto do botão de confirmação</Label>
+                  <Input
+                    id="instagram-follow-gate-button"
+                    placeholder="Já segui"
+                    value={String(node.config.followGateButtonText ?? "")}
+                    onChange={(event) => onUpdate({ ...node.config, followGateButtonText: event.target.value })}
+                    maxLength={20}
+                  />
+                  <p className="text-xs text-muted-foreground">Até 20 caracteres, limite do Instagram.</p>
+                </div>
+                <div className="space-y-1.5">
+                  <Label htmlFor="instagram-not-following-message">Mensagem se a pessoa ainda não seguir</Label>
+                  <Textarea
+                    id="instagram-not-following-message"
+                    placeholder={'Ainda não encontramos o seu follow. Siga o perfil e toque em "Já segui" de novo.'}
+                    value={String(node.config.notFollowingMessage ?? "")}
+                    onChange={(event) => onUpdate({ ...node.config, notFollowingMessage: event.target.value })}
+                    rows={3}
+                    maxLength={640}
+                  />
+                </div>
+                <p className="text-xs text-muted-foreground">Campos vazios usam o texto de exemplo.</p>
+              </>
+            )}
+          </div>
         </div>
       ) : (
         <div className="p-0">
