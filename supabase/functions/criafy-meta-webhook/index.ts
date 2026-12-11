@@ -22,6 +22,7 @@ async function verifySignature(body: ArrayBuffer, signature: string | null, secr
 const FOLLOW_GATE_PREFIX = "qfg:";
 const DEFAULT_FOLLOW_GATE_MESSAGE = "Para receber o conteúdo, siga o nosso perfil e depois toque em \"Já segui\" aqui embaixo. 😉";
 const DEFAULT_FOLLOW_GATE_BUTTON = "Já segui";
+const DEFAULT_FOLLOW_PROFILE_BUTTON = "Seguir perfil";
 const DEFAULT_NOT_FOLLOWING_MESSAGE = "Ainda não encontramos o seu follow. Siga o perfil e toque em \"Já segui\" de novo.";
 const textOr = (value: unknown, fallback: string) =>
   typeof value === "string" && value.trim() ? value.trim() : fallback;
@@ -44,7 +45,12 @@ function buildInstagramMessage(text: string, buttons: MessageButton[]) {
 
 function followGateMessage(nodeConfig: any, username: string, workflowId: string, nodeId: string, text: string) {
   const buttons: MessageButton[] = [];
-  if (username) buttons.push({ type: "web_url", title: "Ver perfil", url: `https://www.instagram.com/${username}/` });
+  // O Instagram não tem botão nativo de "Seguir" em DM: este botão abre o perfil, onde a pessoa toca em Seguir.
+  if (username) buttons.push({
+    type: "web_url",
+    title: textOr(nodeConfig?.followProfileButtonText, DEFAULT_FOLLOW_PROFILE_BUTTON).slice(0, 20),
+    url: `https://www.instagram.com/${username}/`,
+  });
   buttons.push({
     type: "postback",
     title: textOr(nodeConfig?.followGateButtonText, DEFAULT_FOLLOW_GATE_BUTTON).slice(0, 20),
