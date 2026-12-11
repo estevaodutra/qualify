@@ -75,7 +75,7 @@ export function NodeParametersPanel({
               <Label htmlFor="instagram-require-follow">Só enviar para quem segue o perfil</Label>
             </div>
             <p className="text-xs text-muted-foreground">
-              A resposta ao comentário pede para a pessoa seguir, com os botões Ver perfil e um botão de confirmação.
+              A resposta ao comentário pede para a pessoa seguir, com um botão que abre o perfil e um botão de confirmação.
               Quando ela toca no botão, a Qualify confere se ela segue e só então envia a mensagem acima.
             </p>
             {node.config.requireFollow === true && (
@@ -90,6 +90,19 @@ export function NodeParametersPanel({
                     rows={3}
                     maxLength={640}
                   />
+                </div>
+                <div className="space-y-1.5">
+                  <Label htmlFor="instagram-follow-profile-button">Texto do botão que abre o perfil</Label>
+                  <Input
+                    id="instagram-follow-profile-button"
+                    placeholder="Seguir perfil"
+                    value={String(node.config.followProfileButtonText ?? "")}
+                    onChange={(event) => onUpdate({ ...node.config, followProfileButtonText: event.target.value })}
+                    maxLength={20}
+                  />
+                  <p className="text-xs text-muted-foreground">
+                    O Instagram não permite um botão que siga direto pela DM. Este botão abre o perfil, onde a pessoa toca em Seguir.
+                  </p>
                 </div>
                 <div className="space-y-1.5">
                   <Label htmlFor="instagram-follow-gate-button">Texto do botão de confirmação</Label>
