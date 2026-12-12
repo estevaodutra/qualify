@@ -5,6 +5,7 @@ import {
 } from "./message-schemas.ts";
 import { processMessageEvent } from "../webhook-inbound/controllers/MessageController.ts";
 import { type EventContext, type ClassificationResult } from "./event-classifier.ts";
+import { fetchInboundMedia, resolveWahaApiKey } from "./safe-media.ts";
 
 export interface IngestionResult {
   statusCode: number;
@@ -224,15 +225,11 @@ export class MessageIngestionService {
           rawEvent.media_url = rawMediaUrl;
         }
 
-        // Se a URL for remota (ex: WAHA, Z-API, Evolution, CDN) ou vier em base64, baixa/decodifica e salva no bucket público do Supabase
+        // Se a URL for remota (ex: WAHA, CDN) ou vier em base64, baixa/decodifica e salva no bucket público do Supabase
         if ((rawMediaUrl && (rawMediaUrl.startsWith("http://") || rawMediaUrl.startsWith("https://"))) || rawBase64) {
           try {
-            const wahaApiKey = (payload as any).waha_api_key || rawEvent.waha_api_key || instance.external_instance_token || Deno.env.get("WAHA_API_KEY") || "21e886a6f345262e85572ac594b82b36064bcc2f4b28ad76";
-            const headers: Record<string, string> = {};
-            if (wahaApiKey) {
-              headers["X-Api-Key"] = wahaApiKey;
-              headers["Authorization"] = `Bearer ${wahaApiKey}`;
-            }
+            // A key só é enviada ao host do WAHA (ver _shared/safe-media.ts); nunca fica fixa no código.
+            const wahaApiKey = resolveWahaApiKey((payload as any).waha_api_key, rawEvent.waha_api_key, instance.external_instance_token);
 
             let arrayBuffer: ArrayBuffer | null = null;
             let mime = (rawEvent.mimetype || rawEvent.mime_type || rawEvent.contentType as string) || "";
@@ -246,15 +243,13 @@ export class MessageIngestionService {
               }
               arrayBuffer = bytes.buffer;
             } else if (rawMediaUrl) {
-              const mediaRes = await fetch(rawMediaUrl, { headers });
-              if (mediaRes.ok) {
+              const mediaRes = await fetchInboundMedia(rawMediaUrl, wahaApiKey);
+              if (mediaRes) {
                 arrayBuffer = await mediaRes.arrayBuffer();
                 const fetchedMime = mediaRes.headers.get("content-type");
                 if (fetchedMime && fetchedMime !== "application/octet-stream" && fetchedMime !== "application/json") {
                   if (!mime) mime = fetchedMime;
                 }
-              } else {
-                console.warn(`[MessageIngestionService] Could not fetch media from ${rawMediaUrl} (status ${mediaRes.status})`);
               }
             }
 

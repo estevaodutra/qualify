@@ -1,3 +1,4 @@
+import { rejectUnauthorizedInbound } from "../_shared/inbound-auth.ts";
 import {
   type SupportedMessageType,
   validateMessagePayload,
@@ -41,6 +42,8 @@ Deno.serve(async (req) => {
   if (req.method === "OPTIONS") {
     return new Response(null, { headers: corsHeaders });
   }
+  const unauthorized = rejectUnauthorizedInbound(req, corsHeaders);
+  if (unauthorized) return unauthorized;
 
   const startTime = Date.now();
   const url = new URL(req.url);

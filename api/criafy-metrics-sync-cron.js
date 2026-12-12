@@ -1,13 +1,16 @@
 // Vercel Serverless Function: Hourly Instagram Metrics & Performance Synchronization
-const SUPABASE_URL = "https://qualify-supabase.d2x.site";
-const SUPABASE_SERVICE_ROLE_KEY =
-  "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJyb2xlIjoic2VydmljZV9yb2xlIiwiaXNzIjoic3VwYWJhc2UiLCJpYXQiOjE3ODYwNjQ2MzEsImV4cCI6MjEwMTQyNDYzMX0.uTb3j5LmhaahnXkSLXQGoDpAjYAnW2UxCmiK0pnfshU";
+// Configure SUPABASE_URL e SUPABASE_SERVICE_ROLE_KEY nas variáveis de ambiente da Vercel.
+const SUPABASE_URL = process.env.SUPABASE_URL || "https://qualify-supabase.d2x.site";
+const SUPABASE_SERVICE_ROLE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY;
 
 export const config = {
   maxDuration: 60,
 };
 
 export default async function handler(req, res) {
+  if (!SUPABASE_SERVICE_ROLE_KEY) {
+    return res.status(500).json({ error: "SUPABASE_SERVICE_ROLE_KEY não configurada na Vercel." });
+  }
   const force = req.query?.force === "true" || req.body?.force === true;
   const nowIso = new Date().toISOString();
   const nowSec = Math.floor(Date.now() / 1000);

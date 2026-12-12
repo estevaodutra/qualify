@@ -1,6 +1,7 @@
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 import { sendWhatsAppMessage } from "../_shared/whatsapp-client.ts";
 import { logNodeExecution } from "../_shared/workflow-execution-log.ts";
+import { rejectUnlessUserOrService } from "../_shared/inbound-auth.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -66,6 +67,189 @@ const getActionForMessageType = (messageType: string | null): string => {
     text: "message.send_text",
     image: "message.send_image",
     video: "message.send_video",
+    ptv: "message.send_ptv",
+    audio: "message.send_audio",
+    document: "message.send_document",
+    sticker: "message.send_sticker",
+    location: "message.send_location",
+    contact: "message.send_contact",
+    buttons: "message.send_buttons",
+    list: "message.send_list",
+    poll: "message.send_poll",
+    media: "message.send_media",
+  };
+  return actionMap[messageType || "text"] || "message.send_text";
+};
+
+// Converte um passo salvo pelo DispatchSequenceBuilder no config que o whatsapp-client entende.
+// Texto: message_content; botões: message_content + message_buttons; lista: message_content;
+// mídia (image/video/audio/document/...): message_media_url + message_content como legenda.
+const buildStepConfig = (step: DispatchStep): Record<string, unknown> => {
+  const type = step.message_type || "text";
+  const content = formatLineBreaks(step.message_content) || "";
+
+  if (type === "text" || type === "message") {
+    return { content, text: content };
+  }
+  if (type === "buttons") {
+    return { text: content, content, buttons: Array.isArray(step.message_buttons) ? step.message_buttons : [] };
+  }
+  if (type === "list") {
+    return { text: content, content, title: "", buttonText: "Selecionar" };
+  }
+
+  const config: Record<string, unknown> = {
+    url: step.message_media_url || "",
+    caption: content,
+  };
+  if (type === "document") {
+    const fromUrl = (step.message_media_url || "").split("?")[0].split("/").pop() || "";
+    config.filename = decodeURIComponent(fromUrl) || "document";
+  }
+  return config;
+};
+
+interface VariableContext {
+  contactName: string;
+  contactPhone: string;
+  campaignName: string;
+  customFields: Record<string, string>;
+}
+
+// Variáveis aceitas na tela de sequências de disparo ({nome}, {telefone}, {email}) e no
+// seletor geral ({{name}}, {{phone}}); campos personalizados por {campo} ou {{campo}}.
+const replaceVariables = (text: string, ctx: VariableContext): string => {
+  const values: Record<string, string> = {
+    nome: ctx.contactName,
+    name: ctx.contactName,
+    primeiro_nome: ctx.contactName.split(" ")[0] || "",
+    first_name: ctx.contactName.split(" ")[0] || "",
+    telefone: ctx.contactPhone,
+    phone: ctx.contactPhone,
+    email: ctx.customFields.email || "",
+    campanha: ctx.campaignName,
+    campaign: ctx.campaignName,
+  };
+  for (const [key, value] of Object.entries(ctx.customFields)) {
+    if (value !== undefined && value !== null && !(key in values)) values[key] = String(value);
+  }
+  return text.replace(/\{\{\s*([\w.-]+)\s*\}\}|\{([\w.-]+)\}/g, (match, doubleKey, singleKey) => {
+    const key = String(doubleKey || singleKey);
+    return key in values ? values[key] : match;
+  });
+};
+
+const applyVariablesToConfig = (config: Record<string, unknown>, ctx: VariableContext): void => {
+  const visit = (value: unknown): unknown => {
+    if (typeof value === "string") return replaceVariables(value, ctx);
+    if (Array.isArray(value)) return value.map(visit);
+    if (value && typeof value === "object") {
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(value as Record<string, unknown>)) out[k] = visit(v);
+      return out;
+    }
+    return value;
+  };
+  for (const key of Object.keys(config)) {
+    if (key === "url") continue; // não mexe em URLs de mídia
+    config[key] = visit(config[key]);
+  }
+};
+
+const calculateDelayMs = (value: number | null, unit: string | null): number => {
+  const amount = Number(value) || 0;
+  if (amount <= 0) return 0;
+  switch (unit) {
+    case "seconds": return amount * 1000;
+    case "hours": return amount * 3600000;
+    case "days": return amount * 86400000;
+    case "minutes":
+    default: return amount * 60000;
+  }
+};
+
+// Espera a confirmação de entrega (webhook_events) antes do próximo passo, para manter a ordem.
+async function waitForMessageDelivery(supabase: any, messageId?: string | null, zaapId?: string | null, timeoutMs = 5000) {
+  const ids = [messageId, zaapId].filter((id): id is string => typeof id === "string" && /^[\w.:@-]+$/.test(id));
+  if (ids.length === 0) return false;
+  const start = Date.now();
+
+  while (Date.now() - start < timeoutMs) {
+    const { data, error } = await supabase
+      .from("webhook_events")
+      .select("event_type, raw_event")
+      .in("message_id", ids);
+
+    if (!error && data && data.length > 0) {
+      for (const event of data) {
+        const status = event.raw_event?.body?.status;
+        if (
+          status === "SENT" || status === "DELIVERED" || status === "READ" ||
+          ["message_status", "message_received", "message_delivered", "message_read", "played", "read_by_me"].includes(event.event_type)
+        ) {
+          return true;
+        }
+      }
+    }
+    await new Promise((resolve) => setTimeout(resolve, 500));
+  }
+
+  console.log(`[DispatchSequence] Sem confirmação de entrega para ${ids.join(",")}; seguindo após pausa de segurança.`);
+  await new Promise((resolve) => setTimeout(resolve, 2000));
+  return false;
+}
+
+const jsonResponse = (body: unknown, status = 200) =>
+  new Response(JSON.stringify(body), { status, headers: { ...corsHeaders, "Content-Type": "application/json" } });
+
+Deno.serve(async (req) => {
+  if (req.method === "OPTIONS") {
+    return new Response(null, { headers: corsHeaders });
+  }
+  const unauthorized = await rejectUnlessUserOrService(req, corsHeaders);
+  if (unauthorized) return unauthorized;
+
+  const startTime = Date.now();
+
+  try {
+    const supabase = createClient(
+      Deno.env.get("SUPABASE_URL")!,
+      Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!,
+    );
+
+    const body = (await req.json().catch(() => ({}))) as Partial<ExecuteDispatchRequest> & {
+      startFromNodeId?: string;
+      triggerContext?: Record<string, unknown>;
+    };
+
+    const sequenceId = body.sequenceId;
+    const trigger = body.triggerContext || {};
+    const contactPhone = String(body.contactPhone || trigger.respondentPhone || trigger.contactPhone || "").replace(/\D/g, "");
+    const contactName = String(body.contactName || trigger.respondentName || trigger.contactName || "");
+    const contactId = body.contactId;
+    const customFields = (body.customFields || {}) as Record<string, string>;
+    const executionId = body.executionId;
+    let startFromStepIndex = typeof body.startFromStepIndex === "number" ? body.startFromStepIndex : undefined;
+    const startFromNodeId = body.startFromNodeId;
+    const isResumed = Boolean(executionId && (startFromStepIndex !== undefined || startFromNodeId));
+
+    if (!sequenceId || !contactPhone) {
+      return jsonResponse({ error: "sequenceId e contactPhone são obrigatórios" }, 400);
+    }
+
+    // Algumas chamadas (ex.: execute-call-action) mandam só a sequência: a campanha vem dela.
+    let campaignId = body.campaignId;
+    if (!campaignId) {
+      const { data: sequenceRow } = await supabase
+        .from("dispatch_sequences")
+        .select("campaign_id")
+        .eq("id", sequenceId)
+        .maybeSingle();
+      campaignId = sequenceRow?.campaign_id;
+      if (!campaignId) return jsonResponse({ error: "Sequence not found" }, 404);
+    }
+
+    console.log(`[DispatchSequence] Start: sequence=${sequenceId} campaign=${campaignId} contact=${contactPhone}${isResumed ? ` (resume ${executionId})` : ""}`);
 
     // Get campaign with instance
     const { data: campaign, error: campaignError } = await supabase
@@ -115,6 +299,12 @@ const getActionForMessageType = (messageType: string | null): string => {
     }
 
     const typedSteps = steps as DispatchStep[];
+
+    // Retomada por passo específico (manage-workflow-execution manda o id do passo).
+    if (startFromNodeId) {
+      const nodeIndex = typedSteps.findIndex((s) => s.id === startFromNodeId);
+      if (nodeIndex >= 0) startFromStepIndex = nodeIndex;
+    }
 
     // Get webhook config
     const { data: webhookConfig } = await supabase
@@ -188,7 +378,8 @@ const getActionForMessageType = (messageType: string | null): string => {
 
           const { data: savedExecution, error: saveError } = await supabase
             .from("sequence_executions")
-            .insert({
+            // upsert: numa execução retomada a linha já existe e só muda de passo/horário.
+            .upsert({
               id: workflowExecutionId, // reuse the same id as workflow_executions so resume can correlate them
               user_id: userId,
               campaign_id: campaignId,
@@ -317,8 +508,8 @@ const getActionForMessageType = (messageType: string | null): string => {
                 response_time_ms: responseTimeMs,
                 payload: {
                   ...payload,
-                  zapiUrl: result.requestUrl,
-                  zapiBody: result.requestBody,
+                  providerUrl: result.requestUrl,
+                  providerBody: result.requestBody,
                   curl: result.curl,
                 } as any,
               });

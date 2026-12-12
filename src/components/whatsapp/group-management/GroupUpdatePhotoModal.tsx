@@ -42,7 +42,7 @@ export function GroupUpdatePhotoModal({ instanceId, groupId, onSuccess, children
       const { error: uploadError } = await supabase.storage.from("group-photos").upload(path, file);
       if (uploadError) throw uploadError;
       const { data: urlData } = supabase.storage.from("group-photos").getPublicUrl(path);
-      const { error } = await supabase.functions.invoke("zapi-proxy", {
+      const { error } = await supabase.functions.invoke("whatsapp-proxy", {
         body: { instanceId, endpoint: "/update-group-photo", method: "POST", body: { phone: groupId, photo: urlData.publicUrl } },
       });
       if (error) throw error;

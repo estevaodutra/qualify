@@ -1,6 +1,7 @@
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.49.4";
-import { fetchZApi } from "../_shared/n8n-router.ts";
+import { callWhatsAppProvider } from "../_shared/n8n-router.ts";
 import { triggerSystemWebhook } from "../_shared/system-webhook.ts";
+import { unlinkInstanceSession } from "../_shared/instance-session.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -94,32 +95,15 @@ Deno.serve(async (req) => {
     const resolvedId = id || "";
     const resolvedToken = token_val || "";
 
-    let zapiResponse;
+    let providerResponse;
     
     if (method === "disconnect") {
       console.log(`[connect-instance] Disconnecting session ${resolvedId}`);
-      
-      const { error: dbError } = await adminClient
-        .from("instances")
-        .update({
-          status: "disconnected"
-        })
-        .eq("id", instanceId);
 
-      if (dbError) {
-        console.error("[connect-instance] Failed to unlink instance in database:", dbError);
-      } else {
-        await triggerSystemWebhook(adminClient, "instance.disconnected", {
-          id: instanceId,
-          name: instance.name,
-          phone: instance.phone,
-          provider: instance.provider || "z-api",
-          user_id: instance.user_id
-        });
-      }
-
+      // 1. Avisa o WAHA primeiro, enquanto o id da sessão ainda está gravado (o roteador lê o id do banco).
+      let disconnectWarning: string | null = null;
       try {
-        zapiResponse = await fetchZApi(
+        const disconnectResponse = await callWhatsAppProvider(
           resolvedId,
           resolvedToken,
           "/disconnect",
@@ -128,17 +112,36 @@ Deno.serve(async (req) => {
           {},
           instanceId
         );
-      } catch (zapiErr: any) {
-        console.error("Z-API disconnect request failed:", zapiErr);
-        return new Response(
-          JSON.stringify({ success: true, warning: "Z-API disconnect failed, but unlinked in database" }),
-          { status: 200, headers: { ...corsHeaders, "Content-Type": "application/json" } }
-        );
+        if (!disconnectResponse.ok) {
+          disconnectWarning = "Provider session already stopped or disconnected";
+          console.warn(`[connect-instance] WAHA disconnect returned HTTP ${disconnectResponse.status}`);
+        }
+      } catch (providerErr: any) {
+        console.error("WAHA disconnect request failed:", providerErr);
+        disconnectWarning = "WAHA disconnect failed, but unlinked in database";
       }
+
+      // 2. Desvincula: o WAHA apaga a sessão ao desconectar, então a próxima conexão cria uma nova
+      // (ver _shared/instance-session.ts).
+      const { error: dbError } = await unlinkInstanceSession(adminClient, instanceId);
+      if (!dbError) {
+        await triggerSystemWebhook(adminClient, "instance.disconnected", {
+          id: instanceId,
+          name: instance.name,
+          phone: instance.phone,
+          provider: instance.provider || "waha",
+          user_id: instance.user_id
+        });
+      }
+
+      return new Response(
+        JSON.stringify({ success: !dbError, unlinked: !dbError, ...(disconnectWarning ? { warning: disconnectWarning } : {}) }),
+        { status: dbError ? 500 : 200, headers: { ...corsHeaders, "Content-Type": "application/json" } }
+      );
     } else if (method === "phone") {
       const cleanPhone = phone?.replace(/\D/g, "");
       console.log(`[connect-instance] Generating pairing code for ${cleanPhone}`);
-      zapiResponse = await fetchZApi(
+      providerResponse = await callWhatsAppProvider(
         resolvedId,
         resolvedToken,
         "/pairing-code",
@@ -149,7 +152,7 @@ Deno.serve(async (req) => {
       );
     } else {
       console.log(`[connect-instance] Generating QR code image`);
-      zapiResponse = await fetchZApi(
+      providerResponse = await callWhatsAppProvider(
         resolvedId,
         resolvedToken,
         "/qr-code/image",
@@ -160,25 +163,19 @@ Deno.serve(async (req) => {
       );
     }
 
-    const responseText = await zapiResponse.text();
+    const responseText = await providerResponse.text();
     let data = null;
     try {
       data = responseText ? JSON.parse(responseText) : null;
     } catch (e) {
-      console.error("Failed to parse Z-API response as JSON:", responseText);
+      console.error("Failed to parse WAHA response as JSON:", responseText);
     }
 
-    if (!zapiResponse.ok) {
-      console.error(`[connect-instance] Z-API Error (HTTP ${zapiResponse.status}):`, data || responseText);
-      if (method === "disconnect") {
-        return new Response(
-          JSON.stringify({ success: true, warning: "Provider session already stopped or disconnected" }),
-          { status: 200, headers: { ...corsHeaders, "Content-Type": "application/json" } }
-        );
-      }
+    if (!providerResponse.ok) {
+      console.error(`[connect-instance] WAHA Error (HTTP ${providerResponse.status}):`, data || responseText);
       return new Response(
-        JSON.stringify({ error: "Z-API request failed", details: data || responseText }),
-        { status: zapiResponse.status, headers: { ...corsHeaders, "Content-Type": "application/json" } }
+        JSON.stringify({ error: "WAHA request failed", details: data || responseText }),
+        { status: providerResponse.status, headers: { ...corsHeaders, "Content-Type": "application/json" } }
       );
     }
 

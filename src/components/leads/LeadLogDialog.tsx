@@ -101,8 +101,10 @@ export function LeadLogDialog({ lead, open, onOpenChange }: LeadLogDialogProps) 
           for (const item of gmlData) {
             let cleanPayload = item.payload;
             if (cleanPayload && typeof cleanPayload === "object") {
-              const { curl, zapiUrl, zapiBody, ...other } = cleanPayload as any;
-              cleanPayload = zapiBody && typeof zapiBody === "object" ? { ...other, ...zapiBody } : (Object.keys(other).length > 0 ? other : cleanPayload);
+              // Logs antigos usam zapiUrl/zapiBody; os novos, providerUrl/providerBody.
+              const { curl, providerUrl, providerBody, zapiUrl, zapiBody, ...other } = cleanPayload as any;
+              const requestBody = providerBody ?? zapiBody;
+              cleanPayload = requestBody && typeof requestBody === "object" ? { ...other, ...requestBody } : (Object.keys(other).length > 0 ? other : cleanPayload);
             }
 
             logs.push({

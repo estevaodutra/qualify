@@ -60,7 +60,7 @@ Deno.serve(async (req) => {
     console.log(`[auto-classify] Analyzing unknown event: ${event_subtype} from ${source}`);
 
     // Call Gemini API via fetch to avoid ESM issues
-    const prompt = `You are an expert in WhatsApp API webhooks (WAHA, Z-API).
+    const prompt = `You are an expert in WhatsApp API webhooks (WAHA).
 A new unknown webhook event was received.
 Source Provider: ${source}
 Event Subtype / Name: ${event_subtype}

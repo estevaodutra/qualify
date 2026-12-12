@@ -48,7 +48,7 @@ Deno.serve(async (req) => {
           throw new Error("Instance configuration or credentials not found (Missing Token)");
         }
 
-        // Prepare payload for Z-API
+        // Prepare payload for WAHA
         let action = "message.send_text";
         const nodeConfig: Record<string, any> = {};
 
@@ -88,7 +88,7 @@ Deno.serve(async (req) => {
           },
         };
 
-        // Enviar a mensagem para a Z-API
+        // Enviar a mensagem para a WAHA
         const waResult = await sendWhatsAppMessage(payload);
 
         if (!waResult.ok) {

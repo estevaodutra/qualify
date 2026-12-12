@@ -36,8 +36,9 @@ import {
   Pencil, ImageIcon, UserPlus, UserMinus, ShieldAlert, ShieldCheck, ShieldPlus, ShieldMinus, Settings, CircleDot,
   Shuffle, Tag, Award, Sliders, Sparkles, Info, RefreshCw, HelpCircle,
   ChevronDown, CheckCircle2, ArrowUp, ArrowDown, Copy, PhoneCall,
-  Workflow, FolderPlus, SendHorizontal
+  Workflow, FolderPlus, SendHorizontal, Megaphone
 } from "lucide-react";
+import { BulkDispatchConfig } from "./BulkDispatchConfig";
 import {
   Dialog,
   DialogContent,
@@ -212,6 +213,7 @@ const NODE_TITLES: Record<string, { title: string; icon: React.ElementType }> = 
   phone_call: { title: "Ligação", icon: PhoneCall },
   ura: { title: "URA", icon: PhoneCall },
   trigger_workflow: { title: "Ativar outro fluxo", icon: Workflow },
+  bulk_dispatch: { title: "Disparo em massa", icon: Megaphone },
 };
 
 const QUICK_DELAYS = [
@@ -3110,6 +3112,11 @@ export function UnifiedNodeConfigPanel({
                 </Select>
               </div>
             </div>
+          )}
+
+          {/* BULK_DISPATCH - Disparo em massa */}
+          {node.nodeType === "bulk_dispatch" && (
+            <BulkDispatchConfig config={currentConfig} onChange={updateMultipleConfigs} />
           )}
 
           {/* TRIGGER_WORKFLOW - Ativar outro fluxo */}

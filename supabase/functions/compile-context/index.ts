@@ -1,3 +1,4 @@
+import { rejectUnlessUserOrService } from "../_shared/inbound-auth.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 import { sendWhatsAppMessage } from "../_shared/whatsapp-client.ts";
 
@@ -14,6 +15,8 @@ Deno.serve(async (req) => {
   if (req.method === "OPTIONS") {
     return new Response(null, { headers: corsHeaders });
   }
+  const unauthorized = await rejectUnlessUserOrService(req, corsHeaders);
+  if (unauthorized) return unauthorized;
 
   try {
     const supabase = createClient(
@@ -92,7 +95,7 @@ Deno.serve(async (req) => {
         ...(evtMediaUrl ? { media_url: evtMediaUrl } : {}),
       });
 
-      // Z-API wraps text inside body.text.message; other providers use body.text or message.conversation
+      // Formato legado: body.text.message; o WAHA/n8n usa body.text or message.conversation
       const textContent = raw.body?.text?.message || raw.body?.text || raw.message?.conversation || raw.message?.extendedTextMessage?.text || "";
 
       switch (event.event_type) {
@@ -101,7 +104,7 @@ Deno.serve(async (req) => {
           break;
 
         case "image_message": {
-          // Z-API: body.image.imageUrl  |  fallback: body.imageUrl / imageUrl
+          // Formato legado: body.image.imageUrl  |  fallback: body.imageUrl / imageUrl
           const imgUrl = raw.body?.image?.imageUrl || raw.body?.imageUrl || raw.imageUrl || "";
           const caption = raw.body?.image?.caption || "";
           if (imgUrl) compilation.images.push(imgUrl);
@@ -110,14 +113,14 @@ Deno.serve(async (req) => {
         }
 
         case "audio_message": {
-          // Z-API: body.audio.audioUrl
+          // Formato legado: body.audio.audioUrl
           const audioUrl = raw.body?.audio?.audioUrl || raw.body?.audioUrl || raw.audioUrl || "";
           if (audioUrl) compilation.audios.push(audioUrl);
           break;
         }
 
         case "video_message": {
-          // Z-API: body.video.videoUrl
+          // Formato legado: body.video.videoUrl
           const videoUrl = raw.body?.video?.videoUrl || raw.body?.videoUrl || raw.videoUrl || "";
           const videoCaption = raw.body?.video?.caption || "";
           if (videoUrl) compilation.videos.push(videoUrl);
@@ -126,7 +129,7 @@ Deno.serve(async (req) => {
         }
 
         case "document_message": {
-          // Z-API: body.document.documentUrl
+          // Formato legado: body.document.documentUrl
           const docUrl = raw.body?.document?.documentUrl || raw.body?.documentUrl || raw.documentUrl || "";
           const docName = raw.body?.document?.fileName || raw.body?.document?.title || "";
           if (docUrl) compilation.documents.push(docName ? `${docName}: ${docUrl}` : docUrl);

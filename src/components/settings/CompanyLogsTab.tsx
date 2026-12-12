@@ -556,8 +556,11 @@ export function CompanyLogsTab({ companyId }: CompanyLogsTabProps) {
                   const payload = selectedDispatchLog.payload as Record<string, any> | null;
                   if (!payload || Object.keys(payload).length === 0) return null;
 
-                  const displayPayload = payload.zapiBody && typeof payload.zapiBody === "object"
-                    ? { ...otherPayload, ...payload.zapiBody }
+                  // Logs antigos usam zapiUrl/zapiBody; os novos, providerUrl/providerBody.
+                  const { curl, providerUrl, providerBody, zapiUrl, zapiBody, ...otherPayload } = payload;
+                  const requestBody = providerBody ?? zapiBody;
+                  const displayPayload = requestBody && typeof requestBody === "object"
+                    ? { ...otherPayload, ...requestBody }
                     : (Object.keys(otherPayload).length > 0 ? otherPayload : payload);
 
                   return (

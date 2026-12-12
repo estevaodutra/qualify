@@ -189,7 +189,7 @@ export default function AdminEventDictionary() {
             <CardContent className="space-y-6">
               <div>
                 <h4 className="font-semibold mb-3 flex items-center gap-2">
-                  <Badge variant="outline">Z-API</Badge> Classificado via 3 fontes:
+                  <Badge variant="outline">n8n (formato genérico)</Badge> Classificado via 3 fontes:
                 </h4>
                 <div className="space-y-4">
                   <div className="rounded-md border">
@@ -202,7 +202,7 @@ export default function AdminEventDictionary() {
                       </TableHeader>
                       <TableBody>
                         <TableRow>
-                          <TableCell className="font-mono text-xs">ZAPI_EVENT_MAP</TableCell>
+                          <TableCell className="font-mono text-xs">GENERIC_EVENT_MAP</TableCell>
                           <TableCell className="text-xs">
                             Nomes diretos de eventos. Ex: <code className="text-primary">poll.vote</code>, <code className="text-primary">message.ack</code>, <code className="text-primary">connection.update</code>.
                           </TableCell>

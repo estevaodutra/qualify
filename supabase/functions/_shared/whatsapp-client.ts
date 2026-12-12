@@ -1,4 +1,5 @@
-import { fetchZApi } from "./n8n-router.ts";
+import { callWhatsAppProvider } from "./n8n-router.ts";
+import { isGroupTarget, toContactNumber, toGroupJid } from "./whatsapp-target.ts";
 
 export interface StandardizedPayload {
   action: string;
@@ -27,7 +28,7 @@ export interface StandardizedPayload {
   };
 }
 
-export interface ZApiResponse {
+export interface ProviderResponse {
   zaapId?: string;
   messageId?: string;
   ok: boolean;
@@ -38,7 +39,7 @@ export interface ZApiResponse {
   curl?: string;
 }
 
-function getZApiHeaders(): Record<string, string> {
+function getProviderHeaders(): Record<string, string> {
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
   };
@@ -53,7 +54,7 @@ function getZApiHeaders(): Record<string, string> {
   return headers;
 }
 
-export async function sendWhatsAppMessage(payload: StandardizedPayload | any): Promise<ZApiResponse> {
+export async function sendWhatsAppMessage(payload: StandardizedPayload | any): Promise<ProviderResponse> {
   const action = payload.action;
   const instance = payload.instance || {};
   const destination = payload.destination || {
@@ -69,39 +70,16 @@ export async function sendWhatsAppMessage(payload: StandardizedPayload | any): P
   };
   const { provider, externalId, externalToken } = instance;
   
-  // Normalizar JID/Phone: para grupos reais, usar o JID com @g.us.
-  // Para privado, usar o phone puro apenas com números (sem @c.us, sem @).
-  const isActualGroup = (val: string) => {
-    if (!val) return false;
-    if (val.includes("@s.whatsapp.net") || val.includes("@c.us")) return false;
-    if (val.includes("@g.us") || val.includes("-group")) {
-      const clean = val.replace("-group", "").replace("@g.us", "").replace(/\D/g, "");
-      return clean.startsWith("1203") || clean.length > 15 || val.split(/[@-]/)[0].includes("-");
-    }
-    const clean = val.replace(/\D/g, "");
-    return clean.startsWith("1203") || clean.length > 15;
-  };
-
-  let target = "";
+  // Grupo vai como <dígitos>@g.us; contato, só com os dígitos (ver _shared/whatsapp-target.ts).
   const jid = destination?.jid || "";
   const phone = destination?.phone || "";
-  const isGroup = isActualGroup(jid) || isActualGroup(phone);
-
-  if (isGroup) {
-    const rawVal = isActualGroup(jid) ? jid : phone;
-    const cleanDigits = rawVal.replace("-group", "").replace("@g.us", "").replace(/\D/g, "");
-    // Para grupos no WAHA/Z-API: sempre enviar com @g.us (nunca colocar prefixo @)
-    target = `${cleanDigits}@g.us`;
-  } else {
-    // É conversa privada com um contato individual! Mandar apenas o número de telefone (sem @c.us, sem @, apenas dígitos)
-    const rawVal = phone || jid || "";
-    target = rawVal.replace("@s.whatsapp.net", "").replace("@c.us", "").replace("-group", "").replace("@g.us", "").replace(/\D/g, "");
-  }
+  const isGroup = isGroupTarget(jid) || isGroupTarget(phone);
+  const target = isGroup
+    ? toGroupJid(isGroupTarget(jid) ? jid : phone)
+    : toContactNumber(phone || jid || "");
 
   console.log(`[whatsapp-client] Sending action ${action} to ${target} via provider ${provider} (isGroup: ${isGroup})`);
 
-  // Z-API base URL:
-  const baseUrl = `https://api.z-api.io/instances/${externalId}/token/${externalToken}`;
   let endpoint = "";
   let body: Record<string, any> = { 
     phone: target,
@@ -125,7 +103,7 @@ export async function sendWhatsAppMessage(payload: StandardizedPayload | any): P
   } else if (mentionAll) {
     mentions = ["all"];
   } else if (mentionMember && isGroup) {
-    const memberPhone = config.memberPhone || config.phone || (phone && !isActualGroup(phone) ? phone : "") || (jid && !isActualGroup(jid) ? jid : "");
+    const memberPhone = config.memberPhone || config.phone || (phone && !isGroupTarget(phone) ? phone : "") || (jid && !isGroupTarget(jid) ? jid : "");
     const cleanMember = String(memberPhone || "").replace("@c.us", "").replace("@s.whatsapp.net", "").replace(/\D/g, "");
     if (cleanMember) {
       mentions = [`${cleanMember}@c.us`];
@@ -415,15 +393,13 @@ export async function sendWhatsAppMessage(payload: StandardizedPayload | any): P
       }
   }
 
-  const url = `https://api.z-api.io/instances/${externalId}/token/${externalToken}${endpoint}`;
-  const headers = getZApiHeaders();
-  const curlHeaders = Object.entries(headers)
-    .map(([k, v]) => `-H "${k}: ${v}"`)
-    .join(" ");
-  const curl = `curl -X POST "${url}" ${curlHeaders} -d '${JSON.stringify(body)}'`;
+  // URL e curl só servem para log: o token da instância e os cabeçalhos de credencial ficam de fora.
+  const url = `provider://instances/${externalId}${endpoint}`;
+  const headers = getProviderHeaders();
+  const curl = `POST ${url} -d '${JSON.stringify(body)}'`;
 
   try {
-    const response = await fetchZApi(
+    const response = await callWhatsAppProvider(
       externalId || instance.id || "",
       externalToken || "",
       endpoint,
@@ -447,7 +423,7 @@ export async function sendWhatsAppMessage(payload: StandardizedPayload | any): P
         console.warn(`[whatsapp-client] Provider returned HTTP ${response.status}, retrying once in 2s...`);
         await new Promise((r) => setTimeout(r, 2000));
         try {
-          const retryResp = await fetchZApi(
+          const retryResp = await callWhatsAppProvider(
             externalId || instance.id || "",
             externalToken || "",
             endpoint,
@@ -483,7 +459,7 @@ export async function sendWhatsAppMessage(payload: StandardizedPayload | any): P
         }
       }
 
-      console.error(`[whatsapp-client] Z-API Error (HTTP ${response.status}):`, responseData);
+      console.error(`[whatsapp-client] WAHA Error (HTTP ${response.status}):`, responseData);
       return {
         ok: false,
         status: response.status,
@@ -521,7 +497,7 @@ export async function sendWhatsAppMessage(payload: StandardizedPayload | any): P
       curl,
     };
   } catch (error: any) {
-    console.error("[whatsapp-client] Network error calling Z-API:", error);
+    console.error("[whatsapp-client] Network error calling WAHA:", error);
     return {
       ok: false,
       status: 500,
@@ -533,33 +509,32 @@ export async function sendWhatsAppMessage(payload: StandardizedPayload | any): P
   }
 }
 
-// Fetch group members directly from Z-API
+// Fetch group members from WAHA (via n8n)
 export async function groupGetMembers(instance: any, groupJid: string): Promise<any[]> {
   const { external_instance_id: id, external_instance_token: token } = instance;
   
-  // Z-API uses normalized JID (e.g. 123456789-group or 123456789@g.us depending on exact endpoint)
-  // Standard format for query param is groupId. Usually Z-API expects groupId
+  // O WAHA espera o JID do grupo com @g.us (nunca -group).
   const groupId = groupJid.includes("@") ? groupJid : `${groupJid.replace("-group", "")}@g.us`;
   
   console.log(`[whatsapp-client] Fetching group members: groupId=${groupId}`);
   
-  const response = await fetchZApi(
+  const response = await callWhatsAppProvider(
     id,
     token,
     `/group-members?groupId=${groupId}`,
     "GET",
     null,
-    getZApiHeaders(),
+    getProviderHeaders(),
     instance.id
   );
   
   if (!response.ok) {
     const errorText = await response.text();
-    throw new Error(`Z-API group-members error (${response.status}): ${errorText}`);
+    throw new Error(`WAHA group-members error (${response.status}): ${errorText}`);
   }
   
   const data = await response.json();
-  // Z-API returns a list of members. Format is: [{ phone: "...", name: "...", isAdmin: false }]
+  // Lista de membros. Formato: [{ phone: "...", name: "...", isAdmin: false }]
   return data;
 }
 
@@ -567,20 +542,20 @@ export async function groupGetMembers(instance: any, groupJid: string): Promise<
 export async function getInstanceStatus(instance: any, triggerN8n: boolean = true): Promise<any> {
   const { external_instance_id: id, external_instance_token: token } = instance;
   
-  const response = await fetchZApi(
+  const response = await callWhatsAppProvider(
     id,
     token,
     "/status",
     "GET",
     null,
-    getZApiHeaders(),
+    getProviderHeaders(),
     instance.id,
     triggerN8n
   );
 
   if (!response.ok) {
     const errorText = await response.text();
-    throw new Error(`Z-API status error (${response.status}): ${errorText}`);
+    throw new Error(`WAHA status error (${response.status}): ${errorText}`);
   }
 
   const data = await response.json();
@@ -590,7 +565,7 @@ export async function getInstanceStatus(instance: any, triggerN8n: boolean = tru
     throw new Error(`Empty or invalid response from provider for instance ${id}`);
   }
 
-  // Check for Z-API format
+  // Formato com objeto "instance" (resposta legada do n8n)
   if (item?.instance) {
     return {
       connected: item.instance.connected === true || String(item.instance.connected).toLowerCase() === "true",
@@ -635,12 +610,13 @@ export async function getInstanceStatus(instance: any, triggerN8n: boolean = tru
     returnedId: returnedId,
     returnedToken: token,
     phone: phone,
-    lid: lid
+    lid: lid,
+    state: statusStr || null,
   };
 }
 
-// Register all webhooks in Z-API
-export async function registerZApiWebhooks(instance: any, webhookUrl: string): Promise<void> {
+// Register all webhooks in WAHA (via n8n)
+export async function registerProviderWebhooks(instance: any, webhookUrl: string): Promise<void> {
   const { external_instance_id: id, external_instance_token: token } = instance;
   
   const endpoints = [
@@ -652,13 +628,13 @@ export async function registerZApiWebhooks(instance: any, webhookUrl: string): P
   for (const ep of endpoints) {
     try {
       console.log(`[whatsapp-client] Registering webhook ${ep} with URL ${webhookUrl}`);
-      const response = await fetchZApi(
+      const response = await callWhatsAppProvider(
         id,
         token,
         ep,
         "PUT",
         { value: webhookUrl },
-        getZApiHeaders(),
+        getProviderHeaders(),
         instance.id,
         false // triggerN8n = false
       );

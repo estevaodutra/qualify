@@ -27,7 +27,7 @@ export type InstanceFunction = "dispatcher" | "admin" | "spy" | "funnel";
 export interface Instance {
   id: string;
   name: string;
-  provider: "Z-API" | "Evolution API" | "Meta Business API" | "WAHA";
+  provider: "WAHA";
   function: InstanceFunction;
   status: "connected" | "disconnected" | "waitingConnection";
   health: number;
@@ -90,12 +90,6 @@ const getRelativeTime = (date: string | null): string => {
 // Get provider features
 const getProviderFeatures = (provider: string): string[] => {
   switch (provider) {
-    case "Z-API":
-      return ["Text", "Media", "Templates", "Webhooks"];
-    case "Evolution API":
-      return ["Text", "Media", "Groups", "Status"];
-    case "Meta Business API":
-      return ["Official API", "Templates", "Analytics"];
     case "WAHA":
       return ["Text", "Media", "Groups", "Webhooks"];
     default:
@@ -106,12 +100,6 @@ const getProviderFeatures = (provider: string): string[] => {
 // Get provider documentation URL
 const getProviderDocumentation = (provider: string): string => {
   switch (provider) {
-    case "Z-API":
-      return "https://developer.z-api.io";
-    case "Evolution API":
-      return "https://doc.evolution-api.com";
-    case "Meta Business API":
-      return "https://developers.facebook.com/docs/whatsapp";
     case "WAHA":
       return "https://waha.devlike.pro";
     default:

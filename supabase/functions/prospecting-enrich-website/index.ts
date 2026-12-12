@@ -1,3 +1,4 @@
+import { rejectUnlessServiceRole } from "../_shared/inbound-auth.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 import { scoreLead } from "../_shared/prospecting-qualification.ts";
 import { classifyPhone } from "../_shared/prospecting-phone-parser.ts";
@@ -80,6 +81,8 @@ Deno.serve(async (req) => {
   if (req.method === "OPTIONS") {
     return new Response(null, { headers: corsHeaders });
   }
+  const unauthorized = rejectUnlessServiceRole(req, corsHeaders);
+  if (unauthorized) return unauthorized;
 
   try {
     const supabaseUrl = Deno.env.get("SUPABASE_URL")!;

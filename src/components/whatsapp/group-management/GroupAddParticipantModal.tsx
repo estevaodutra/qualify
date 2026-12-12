@@ -36,7 +36,7 @@ export function GroupAddParticipantModal({ instanceId, groupId, onSuccess, child
   const handleSubmit = async () => {
     setLoading(true);
     try {
-      const { error } = await supabase.functions.invoke("zapi-proxy", {
+      const { error } = await supabase.functions.invoke("whatsapp-proxy", {
         body: { instanceId, endpoint: "/add-participant", method: "POST", body: { phone: groupId, phones } },
       });
       if (error) throw error;

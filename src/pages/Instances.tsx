@@ -10,7 +10,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { MessageSquare, Settings, RefreshCw, CheckCircle, XCircle, Plus, Loader2, Trash2, Radio, Shield, Eye, GitBranch, Pencil, QrCode, Phone, ArrowLeft, Copy, Clock, AlertTriangle, Info } from "lucide-react";
+import { MessageSquare, Settings, RefreshCw, CheckCircle, XCircle, Plus, Loader2, Trash2, Radio, Shield, Eye, GitBranch, Pencil, QrCode, Phone, ArrowLeft, Copy, Clock, AlertTriangle } from "lucide-react";
 import { supabase } from "@/integrations/supabase/client";
 import { useToast } from "@/hooks/use-toast";
 import { useLanguage } from "@/i18n";
@@ -260,7 +260,7 @@ export default function Instances({
   });
   const [newInstance, setNewInstance] = useState({
     name: "",
-    provider: "Z-API" as Instance["provider"],
+    provider: "WAHA" as Instance["provider"],
     function: "dispatcher" as InstanceFunction,
     phoneNumber: ""
   });
@@ -661,7 +661,7 @@ export default function Instances({
       setShowAddDialog(false);
       setNewInstance({
         name: "",
-        provider: "Z-API",
+        provider: "WAHA",
         function: "dispatcher",
         phoneNumber: ""
       });
@@ -1224,15 +1224,7 @@ export default function Instances({
                   <SelectValue placeholder={t("instances.selectProvider")} />
                 </SelectTrigger>
                 <SelectContent>
-                  <SelectItem value="Z-API">Z-API</SelectItem>
-                  <SelectItem value="Evolution API">Evolution API</SelectItem>
-                  <SelectItem value="Meta Business API">WhatsApp Business API (Meta)</SelectItem>
-                  <SelectItem value="WAHA">
-                    <div className="flex items-center gap-2" title="Implementação em fase BETA. Algumas funcionalidades podem não funcionar corretamente.">
-                      WAHA
-                      <Info className="h-3 w-3 text-amber-500" />
-                    </div>
-                  </SelectItem>
+                  <SelectItem value="WAHA">WAHA</SelectItem>
                 </SelectContent>
               </Select>
             </div>
@@ -1337,7 +1329,7 @@ export default function Instances({
             </div>
             <div className="space-y-2">
               <Label htmlFor="editProvider">{t("instances.provider")}</Label>
-              <Select value={editInstance?.provider || "Z-API"} onValueChange={value => setEditInstance(prev => prev ? {
+              <Select value={editInstance?.provider || "WAHA"} onValueChange={value => setEditInstance(prev => prev ? {
               ...prev,
               provider: value as Instance["provider"]
             } : null)}>
@@ -1345,15 +1337,7 @@ export default function Instances({
                   <SelectValue placeholder={t("instances.selectProvider")} />
                 </SelectTrigger>
                 <SelectContent>
-                  <SelectItem value="Z-API">Z-API</SelectItem>
-                  <SelectItem value="Evolution API">Evolution API</SelectItem>
-                  <SelectItem value="Meta Business API">WhatsApp Business API (Meta)</SelectItem>
-                  <SelectItem value="WAHA">
-                    <div className="flex items-center gap-2" title="Implementação em fase BETA. Algumas funcionalidades podem não funcionar corretamente.">
-                      WAHA
-                      <Info className="h-3 w-3 text-amber-500" />
-                    </div>
-                  </SelectItem>
+                  <SelectItem value="WAHA">WAHA</SelectItem>
                 </SelectContent>
               </Select>
             </div>

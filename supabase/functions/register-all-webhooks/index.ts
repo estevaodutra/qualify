@@ -1,5 +1,6 @@
+import { rejectUnlessServiceRole } from "../_shared/inbound-auth.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
-import { fetchZApi } from "../_shared/n8n-router.ts";
+import { callWhatsAppProvider } from "../_shared/n8n-router.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -10,6 +11,8 @@ Deno.serve(async (req) => {
   if (req.method === "OPTIONS") {
     return new Response(null, { headers: corsHeaders });
   }
+  const unauthorized = rejectUnlessServiceRole(req, corsHeaders);
+  if (unauthorized) return unauthorized;
 
   try {
     const supabaseUrl = Deno.env.get("SUPABASE_URL")!;
@@ -41,7 +44,7 @@ Deno.serve(async (req) => {
       if (!id || !token) continue;
 
       try {
-        const response = await fetchZApi(
+        const response = await callWhatsAppProvider(
           id,
           token,
           "/update-every-webhooks",

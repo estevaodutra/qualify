@@ -135,7 +135,7 @@ export function useGroupInfo(conversation: ChatConversation | null) {
   const updateNameMutation = useMutation({
     mutationFn: async (newName: string) => {
       if (!instanceId || !groupJid) throw new Error("Parâmetros inválidos");
-      const { error } = await supabase.functions.invoke("zapi-proxy", {
+      const { error } = await supabase.functions.invoke("whatsapp-proxy", {
         body: {
           instanceId,
           endpoint: "/update-group-name",
@@ -161,7 +161,7 @@ export function useGroupInfo(conversation: ChatConversation | null) {
   const updateDescriptionMutation = useMutation({
     mutationFn: async (newDescription: string) => {
       if (!instanceId || !groupJid) throw new Error("Parâmetros inválidos");
-      const { error } = await supabase.functions.invoke("zapi-proxy", {
+      const { error } = await supabase.functions.invoke("whatsapp-proxy", {
         body: {
           instanceId,
           endpoint: "/update-group-description",

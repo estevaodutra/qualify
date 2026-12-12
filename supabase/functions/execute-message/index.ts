@@ -1,6 +1,7 @@
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 import { sendWhatsAppMessage } from "../_shared/whatsapp-client.ts";
 import { logNodeExecution } from "../_shared/workflow-execution-log.ts";
+import { runBulkDispatch, type BulkDispatchResult } from "../_shared/bulk-dispatch.ts";
 import { dispatchWebPushNotification } from "../_shared/push-dispatcher.ts";
 
 const corsHeaders = {
@@ -1862,7 +1863,7 @@ Deno.serve(async (req) => {
           const responseTimeMs = Date.now() - sendStartTime;
           const responseData = result.details || result;
 
-          // Parse Z-API response
+          // Parse WAHA response
           const zaapId = result?.zaapId || null;
           const externalMessageId = result?.messageId || null;
 
@@ -1879,8 +1880,8 @@ Deno.serve(async (req) => {
                 external_message_id: externalMessageId,
                 payload: {
                   ...payload,
-                  zapiUrl: result.requestUrl,
-                  zapiBody: result.requestBody,
+                  providerUrl: result.requestUrl,
+                  providerBody: result.requestBody,
                   curl: result.curl,
                 } as any,
               })
@@ -2192,8 +2193,18 @@ Deno.serve(async (req) => {
 
       if (destinations.length === 0) {
         const isStatusNodeOverride = isManualNodeExecution && sequenceNodes.length > 0 && sequenceNodes[0].node_type === "status";
-        
-        if (!isStatusNodeOverride) {
+        // Fluxos com "Disparo em massa" (ex.: gatilho agendado sem contato) não
+        // precisam de destino próprio: o público vem da configuração do bloco.
+        const hasBulkDispatchNode = sequenceNodes.some((n: any) => n.node_type === "bulk_dispatch");
+
+        if (hasBulkDispatchNode) {
+          console.log(`[ExecuteMessage] Fluxo com Disparo em massa sem destino: usando destino interno para percorrer os blocos`);
+          destinations = [{
+            group_jid: `bulk-dispatch@s.whatsapp.net`,
+            group_name: `Disparo em massa`,
+            isPrivate: true
+          }];
+        } else if (!isStatusNodeOverride) {
           return new Response(
             JSON.stringify({ error: "Nenhum destino configurado para esta campanha. Vincule grupos ou configure instâncias." }),
             { status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" } }
@@ -3022,6 +3033,48 @@ Deno.serve(async (req) => {
           continue;
         }
 
+        // ============= BULK DISPATCH (Disparo em massa) =============
+        // Roda uma vez por execução (não por destino): cria um disparo com o
+        // público configurado e deixa o motor de disparos enviar 1 a 1.
+        if (node.node_type === "bulk_dispatch") {
+          let bulkResult: BulkDispatchResult;
+          try {
+            bulkResult = await runBulkDispatch(supabase, {
+              supabaseUrl,
+              serviceKey: supabaseServiceKey,
+              config: node.config || {},
+              companyId: typedCampaign.company_id || (triggerContext?.companyId as string | undefined),
+              userId: typedCampaign.user_id || userId,
+              sourceWorkflowId: effectiveSequenceId,
+              sourceWorkflowName: typedCampaign.name,
+              sourceNodeId: node.id,
+              sourceExecutionId: workflowExecutionId,
+              fallbackInstanceId: activeInstanceId || (triggerContext?.instanceId as string | undefined),
+            });
+          } catch (bulkErr: any) {
+            bulkResult = { status: "error", message: bulkErr?.message || String(bulkErr) };
+          }
+
+          console.log(`[ExecuteMessage] 📣 bulk_dispatch ${node.id}: ${bulkResult.status} - ${bulkResult.message}`);
+          await logNodeExecution(supabase, {
+            executionId: workflowExecutionId, userId, nodeId: node.id, nodeType: node.node_type,
+            status: bulkResult.status, startedAt: nodeStartedAt,
+            input: {
+              audienceSource: node.config?.audienceSource,
+              groupCampaignIds: node.config?.groupCampaignIds,
+              tags: node.config?.tags,
+              targetWorkflowId: node.config?.targetWorkflowId,
+            },
+            output: { message: bulkResult.message, broadcastId: bulkResult.broadcastId, ...(bulkResult.details || {}) },
+            error: bulkResult.status === "error" ? bulkResult.message : undefined,
+          });
+
+          const nextConn = connections.find(c => c.source_node_id === node.id);
+          currentNodeId = nextConn ? nextConn.target_node_id : null;
+          nodesProcessed++;
+          continue;
+        }
+
         // ============= TRIGGER WORKFLOW (Ativar outro fluxo) =============
         if (node.node_type === "trigger_workflow") {
           const nodeConfig = node.config || {};
@@ -3203,7 +3256,7 @@ Deno.serve(async (req) => {
               }
             }
 
-            // 2. Chamar endpoint da API de WhatsApp / Z-API para criar o grupo
+            // 2. Chamar endpoint do WAHA para criar o grupo
             const createPayload = {
               groupName: finalGroupName,
               phones: resolvedPhones,
@@ -3213,7 +3266,7 @@ Deno.serve(async (req) => {
               description: finalDescription || "",
             };
 
-            const zapiResult = await sendWhatsAppMessage({
+            const sendResult = await sendWhatsAppMessage({
               action: "group.create",
               node: {
                 id: node.id,
@@ -3237,18 +3290,18 @@ Deno.serve(async (req) => {
               config: createPayload,
             });
 
-            console.log("[ExecuteMessage] Resposta group.create:", JSON.stringify(zapiResult));
+            console.log("[ExecuteMessage] Resposta group.create:", JSON.stringify(sendResult));
 
-            if (!zapiResult.ok) {
-              const errMsg = zapiResult.details?.error 
-                || zapiResult.details?.message 
-                || (typeof zapiResult.details === "string" ? zapiResult.details : null)
+            if (!sendResult.ok) {
+              const errMsg = sendResult.details?.error 
+                || sendResult.details?.message 
+                || (typeof sendResult.details === "string" ? sendResult.details : null)
                 || "Falha ao criar o grupo na API de WhatsApp";
               throw new Error(errMsg);
             }
 
             // Extrair o JID / ID do grupo retornado pela API
-            let groupResp = zapiResult.details || (zapiResult as any).response || {};
+            let groupResp = sendResult.details || (sendResult as any).response || {};
             if (Array.isArray(groupResp)) {
               groupResp = groupResp[0] || {};
             }
@@ -3416,7 +3469,7 @@ Deno.serve(async (req) => {
                 inviteLink: inviteLink,
               };
               (triggerContext as any).group = (triggerContext as any).createdGroup;
-              (triggerContext as any).n8nResponse = zapiResult.details || (zapiResult as any).response || groupResp || {};
+              (triggerContext as any).n8nResponse = sendResult.details || (sendResult as any).response || groupResp || {};
             }
 
             // Atualiza a instância ativa para este nó e seguintes
@@ -4439,7 +4492,7 @@ Deno.serve(async (req) => {
                     error_message: result.ok ? null : `HTTP ${result.status}`,
                     response_time_ms: Date.now() - sendStartTime, 
                     provider_response: responseData,
-                    payload: { ...payload, zapiUrl: result.requestUrl, zapiBody: result.requestBody, curl: result.curl } as any,
+                    payload: { ...payload, providerUrl: result.requestUrl, providerBody: result.requestBody, curl: result.curl } as any,
                   }).eq("id", logEntry.id);
                 }
                 
@@ -4594,8 +4647,8 @@ Deno.serve(async (req) => {
                   provider_response: responseData,
                   payload: {
                     ...payload,
-                    zapiUrl: result.requestUrl,
-                    zapiBody: result.requestBody,
+                    providerUrl: result.requestUrl,
+                    providerBody: result.requestBody,
                     curl: result.curl,
                   } as any,
                 }).eq("id", logEntry.id);
@@ -5268,8 +5321,8 @@ Deno.serve(async (req) => {
                         external_message_id: externalMessageId,
                         payload: {
                           ...payload,
-                          zapiUrl: result.requestUrl,
-                          zapiBody: result.requestBody,
+                          providerUrl: result.requestUrl,
+                          providerBody: result.requestBody,
                           curl: result.curl,
                         } as any,
                       })
@@ -6101,7 +6154,7 @@ Deno.serve(async (req) => {
             .select().single();
 
           try {
-            // Publish status via WAHA/Zapi dispatcher
+            // Publish status via WAHA dispatcher
             const result = await sendWhatsAppMessage(payload);
             
             if (logEntry) {
@@ -6443,7 +6496,7 @@ Deno.serve(async (req) => {
               const responseTimeMs = Date.now() - sendStartTime;
               const responseData = result.details || result;
 
-              // Parse Z-API response
+              // Parse WAHA response
               const zaapId = result?.zaapId || null;
               const externalMessageId = result?.messageId || null;
 
@@ -6460,8 +6513,8 @@ Deno.serve(async (req) => {
                     external_message_id: externalMessageId,
                     payload: {
                       ...payload,
-                      zapiUrl: result.requestUrl,
-                      zapiBody: result.requestBody,
+                      providerUrl: result.requestUrl,
+                      providerBody: result.requestBody,
                       curl: result.curl,
                     } as any,
                   })

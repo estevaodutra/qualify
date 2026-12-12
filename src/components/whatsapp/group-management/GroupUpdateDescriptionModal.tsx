@@ -32,7 +32,7 @@ export function GroupUpdateDescriptionModal({ instanceId, groupId, currentDescri
   const handleSubmit = async () => {
     setLoading(true);
     try {
-      const { error } = await supabase.functions.invoke("zapi-proxy", {
+      const { error } = await supabase.functions.invoke("whatsapp-proxy", {
         body: { instanceId, endpoint: "/update-group-description", method: "POST", body: { phone: groupId, description } },
       });
       if (error) throw error;

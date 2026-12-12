@@ -34,7 +34,7 @@ export function GroupSettingsModal({ instanceId, groupId, currentSettings, onSuc
   const handleSubmit = async () => {
     setLoading(true);
     try {
-      const { error } = await supabase.functions.invoke("zapi-proxy", {
+      const { error } = await supabase.functions.invoke("whatsapp-proxy", {
         body: { instanceId, endpoint: "/update-group-settings", method: "POST", body: { phone: groupId, ...settings } },
       });
       if (error) throw error;
