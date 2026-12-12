@@ -1,3 +1,4 @@
+import { rejectUnlessServiceRole } from "../_shared/inbound-auth.ts";
 // Scheduling webhook fan-out: POSTs a prepared payload to the configured
 // per-calendar or global webhook URL. On failure, records into webhook_events
 // for retries by the existing retry infrastructure.
@@ -14,6 +15,8 @@ Deno.serve(async (req) => {
   if (req.method === "OPTIONS") {
     return new Response(null, { headers: corsHeaders });
   }
+  const unauthorized = rejectUnlessServiceRole(req, corsHeaders);
+  if (unauthorized) return unauthorized;
 
   try {
     const body = await req.json();

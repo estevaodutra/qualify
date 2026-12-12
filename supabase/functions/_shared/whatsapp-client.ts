@@ -415,12 +415,10 @@ export async function sendWhatsAppMessage(payload: StandardizedPayload | any): P
       }
   }
 
-  const url = `https://api.z-api.io/instances/${externalId}/token/${externalToken}${endpoint}`;
+  // URL e curl só servem para log: o token da instância e os cabeçalhos de credencial ficam de fora.
+  const url = `provider://instances/${externalId}${endpoint}`;
   const headers = getZApiHeaders();
-  const curlHeaders = Object.entries(headers)
-    .map(([k, v]) => `-H "${k}: ${v}"`)
-    .join(" ");
-  const curl = `curl -X POST "${url}" ${curlHeaders} -d '${JSON.stringify(body)}'`;
+  const curl = `POST ${url} -d '${JSON.stringify(body)}'`;
 
   try {
     const response = await fetchZApi(

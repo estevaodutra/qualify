@@ -1,3 +1,5 @@
+import { rejectUnauthorizedInbound } from "../_shared/inbound-auth.ts";
+import { fetchInboundMedia, resolveWahaApiKey } from "../_shared/safe-media.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 import {
   extractContext,
@@ -43,6 +45,8 @@ Deno.serve(async (req) => {
   if (req.method === "OPTIONS") {
     return new Response(null, { headers: corsHeaders });
   }
+  const unauthorized = rejectUnauthorizedInbound(req, corsHeaders);
+  if (unauthorized) return unauthorized;
 
   const startTime = Date.now();
   let requestBodyObj: any = null;
@@ -277,15 +281,14 @@ Deno.serve(async (req) => {
     const source = payload.provider || payload.source || "api";
     const externalInstanceId = payload.instance_id;
     const receivedAt = payload.received_at || new Date().toISOString();
-    const wahaApiKey = payload.waha_api_key;
+    const wahaApiKey = resolveWahaApiKey(payload.waha_api_key);
     if (rawEvent?.mediaUrl && wahaApiKey) {
       try {
         console.log(`[webhook-inbound] Intercepting media URL: ${rawEvent.mediaUrl}`);
-        const mediaRes = await fetch(rawEvent.mediaUrl, {
-          headers: { "X-Api-Key": wahaApiKey }
-        });
-        
-        if (mediaRes.ok) {
+        // Só baixa de hosts permitidos e só envia a key ao host do WAHA (ver _shared/safe-media.ts).
+        const mediaRes = await fetchInboundMedia(String(rawEvent.mediaUrl), wahaApiKey);
+
+        if (mediaRes) {
           const arrayBuffer = await mediaRes.arrayBuffer();
           const mime = (rawEvent.mimetype as string) || "application/octet-stream";
           // Extrai corretamente a extensão do mimetype, mesmo se houver codecs (ex: video/mp4; codecs=...)
@@ -308,8 +311,6 @@ Deno.serve(async (req) => {
           } else {
             console.error(`[webhook-inbound] Error uploading to storage:`, uploadError);
           }
-        } else {
-          console.error(`[webhook-inbound] Error fetching media from WAHA: ${mediaRes.status}`);
         }
       } catch (err) {
         console.error(`[webhook-inbound] Exception during media upload:`, err);

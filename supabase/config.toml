@@ -129,9 +129,6 @@ verify_jwt = false
 [functions.compile-context]
 verify_jwt = false
 
-[functions.test-db]
-verify_jwt = false
-
 [functions.register-all-webhooks]
 verify_jwt = false
 
@@ -151,9 +148,6 @@ verify_jwt = false
 verify_jwt = false
 
 [functions.received]
-verify_jwt = false
-
-[functions.temp-run-sql]
 verify_jwt = false
 
 # Meta calls these callbacks without a Supabase JWT.
