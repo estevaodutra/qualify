@@ -1,5 +1,6 @@
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 import { getInstanceStatus, registerProviderWebhooks } from "../_shared/whatsapp-client.ts";
+import { shouldUnlinkSession, unlinkInstanceSession } from "../_shared/instance-session.ts";
 import { triggerSystemWebhook } from "../_shared/system-webhook.ts";
 
 const corsHeaders = {
@@ -76,6 +77,7 @@ Deno.serve(async (req) => {
           returnedId: providerStatus.returnedId,
           returnedToken: providerStatus.returnedToken,
           phone: providerStatus.phone || null,
+          state: providerStatus.state || null,
         });
       } catch (err: any) {
         console.warn(`[status-refresh] Network/timeout check for ${inst.name}:`, err.message);
@@ -120,17 +122,19 @@ Deno.serve(async (req) => {
         updates.phone = result.phone;
       }
 
-      // Preservar credenciais de sessão (external_instance_id e token) mesmo quando desconectado
-      if (newStatus === "disconnected") {
-        updates.status = "disconnected";
-      }
+      // Sessão que caiu de verdade é desvinculada: o WAHA apaga a sessão e a reconexão precisa
+      // criar uma nova (ver _shared/instance-session.ts). Erros de rede mantêm o status anterior
+      // e nunca desvinculam.
+      const unlink = newStatus === "disconnected" && shouldUnlinkSession(previousStatus, (result as any).state);
 
-      if (Object.keys(updates).length === 0) continue;
+      if (!unlink && Object.keys(updates).length === 0) continue;
 
-      const { error: updateError } = await supabase
-        .from("instances")
-        .update(updates)
-        .eq("id", instance.id);
+      const { error: updateError } = unlink
+        ? await unlinkInstanceSession(supabase, instance.id, updates)
+        : await supabase
+            .from("instances")
+            .update(updates)
+            .eq("id", instance.id);
 
       if (updateError) {
         console.error(`Error updating instance ${instance.id}:`, updateError);

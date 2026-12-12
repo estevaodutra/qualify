@@ -1,5 +1,6 @@
 import { SupabaseClient } from "https://esm.sh/@supabase/supabase-js@2";
 import { triggerSystemWebhook } from "../../_shared/system-webhook.ts";
+import { shouldUnlinkSession, unlinkInstanceSession } from "../../_shared/instance-session.ts";
 import { type EventContext, type ClassificationResult } from "../../_shared/event-classifier.ts";
 
 export async function processConnectionEvent(
@@ -15,6 +16,8 @@ export async function processConnectionEvent(
     
     let newStatus: "connected" | "disconnected" | "waiting connection" = "disconnected";
     let statusResolved = false;
+    // Estado informado pelo WAHA (ex.: STOPPED, FAILED), usado para decidir se a sessão deve ser desvinculada.
+    let providerState = (eventBody?.status || payloadObj?.status || payloadObj?.state || (rawEvent as any).status) as string | undefined;
 
     if (eventBody?.connected !== undefined) {
       newStatus = eventBody.connected ? "connected" : "disconnected";
@@ -45,6 +48,7 @@ export async function processConnectionEvent(
         }
       } else {
         const typeStr = String(eventBody?.type || rawEvent.type || "").toUpperCase();
+        if (typeStr === "DISCONNECTEDCALLBACK" || typeStr === "DISCONNECTED") providerState = "DISCONNECTED";
         if (typeStr === "CONNECTEDCALLBACK" || typeStr === "CONNECTED") {
           newStatus = "connected";
           statusResolved = true;
@@ -64,10 +68,14 @@ export async function processConnectionEvent(
         updates.phone = eventBody?.phone || rawEvent.phone;
       }
 
-      const { error: updateError } = await supabase
-        .from("instances")
-        .update(updates)
-        .eq("id", instance.id);
+      // Sessão que caiu de verdade: o WAHA apaga a sessão, então o vínculo sai junto (ver _shared/instance-session.ts).
+      const unlink = newStatus === "disconnected" && shouldUnlinkSession(instance.status, providerState);
+      const { error: updateError } = unlink
+        ? await unlinkInstanceSession(supabase, instance.id)
+        : await supabase
+            .from("instances")
+            .update(updates)
+            .eq("id", instance.id);
         
       if (updateError) {
         console.error(`[ConnectionController] Failed to update instance status:`, updateError.message);
