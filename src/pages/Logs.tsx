@@ -88,9 +88,11 @@ function extractCleanPayloadFromDispatch(log: SequenceLog) {
   let cleanPayload: any = log.payload;
 
   if (cleanPayload && typeof cleanPayload === "object") {
-    const { curl, zapiUrl, zapiBody, ...otherPayload } = cleanPayload as Record<string, any>;
-    if (zapiBody && typeof zapiBody === "object") {
-      cleanPayload = { ...otherPayload, ...zapiBody };
+    // Logs antigos usam zapiUrl/zapiBody; os novos, providerUrl/providerBody.
+    const { curl, providerUrl, providerBody, zapiUrl, zapiBody, ...otherPayload } = cleanPayload as Record<string, any>;
+    const requestBody = providerBody ?? zapiBody;
+    if (requestBody && typeof requestBody === "object") {
+      cleanPayload = { ...otherPayload, ...requestBody };
     } else if (Object.keys(otherPayload).length > 0) {
       cleanPayload = otherPayload;
     }

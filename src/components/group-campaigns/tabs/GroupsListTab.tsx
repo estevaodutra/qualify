@@ -123,7 +123,7 @@ export function GroupsListTab({ campaignId }: GroupsListTabProps) {
     setSelectedGroups([]);
     
     try {
-      const { data: proxyData, error: proxyError } = await supabase.functions.invoke("zapi-proxy", {
+      const { data: proxyData, error: proxyError } = await supabase.functions.invoke("whatsapp-proxy", {
         body: {
           instanceId: instance.id,
           endpoint: "/groups",
@@ -154,7 +154,7 @@ export function GroupsListTab({ campaignId }: GroupsListTabProps) {
     if (!instance || !campaignId) return;
 
     try {
-      const { data: proxyData, error: proxyError } = await supabase.functions.invoke("zapi-proxy", {
+      const { data: proxyData, error: proxyError } = await supabase.functions.invoke("whatsapp-proxy", {
         body: {
           instanceId: instance.id,
           endpoint: `/group-members?groupId=${groupJid}`,

@@ -355,11 +355,11 @@ Deno.serve(async (req) => {
             },
           };
 
-          const zapiResult = await sendWhatsAppMessage(payload as any);
-          console.log(`[scheduling-dispatch] direct whatsapp send: ok=${zapiResult.ok} status=${zapiResult.status}`);
-          directSendSuccess = zapiResult.ok;
+          const sendResult = await sendWhatsAppMessage(payload as any);
+          console.log(`[scheduling-dispatch] direct whatsapp send: ok=${sendResult.ok} status=${sendResult.status}`);
+          directSendSuccess = sendResult.ok;
           
-          if (event === "appointment.confirmation" && zapiResult.ok && !appt.confirmation_sent_at) {
+          if (event === "appointment.confirmation" && sendResult.ok && !appt.confirmation_sent_at) {
             await admin
               .from("scheduling_appointments")
               .update({ confirmation_sent_at: new Date().toISOString() })
@@ -368,7 +368,7 @@ Deno.serve(async (req) => {
             await admin.from("scheduling_appointment_events").insert({
               appointment_id: appt.id,
               event_type: "confirmation_sent",
-              payload: { via: "direct_zapi" },
+              payload: { via: "direct_whatsapp" },
             });
           }
         }

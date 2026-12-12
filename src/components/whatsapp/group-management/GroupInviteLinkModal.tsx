@@ -30,7 +30,7 @@ export function GroupInviteLinkModal({ instanceId, groupId, children, open: cont
     setLoading(true);
     setError(null);
     setLink(null);
-    supabase.functions.invoke("zapi-proxy", { body: { instanceId, endpoint: `/group-invitation-link/${groupId}`, method: "GET" } })
+    supabase.functions.invoke("whatsapp-proxy", { body: { instanceId, endpoint: `/group-invitation-link/${groupId}`, method: "GET" } })
       .then(({ data, error: fnError }) => { if (fnError) throw fnError; setLink(data?.invitationLink || ""); })
       .catch((err) => setError((err as Error).message || "Falha ao buscar link"))
       .finally(() => setLoading(false));

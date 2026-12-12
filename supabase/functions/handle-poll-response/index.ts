@@ -24,7 +24,7 @@ interface PollResponseRequest {
     option_text: string;
   };
   timestamp: string;
-  _raw_event?: Record<string, unknown>; // Original Z-API payload for forwardRawBody
+  _raw_event?: Record<string, unknown>; // Payload original do provedor for forwardRawBody
 }
 
 interface PollMessage {

@@ -1,5 +1,5 @@
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.49.4";
-import { fetchZApi } from "../_shared/n8n-router.ts";
+import { callWhatsAppProvider } from "../_shared/n8n-router.ts";
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -290,9 +290,9 @@ Deno.serve(async (req) => {
       );
     }
 
-    console.log(`Validating phone directly with Z-API: ${cleanPhone}`);
+    console.log(`Validating phone directly with WAHA: ${cleanPhone}`);
 
-    const webhookResponse = await fetchZApi(
+    const webhookResponse = await callWhatsAppProvider(
       instance.external_instance_id,
       instance.external_instance_token,
       `/phone-exists/${cleanPhone}`,
@@ -302,12 +302,12 @@ Deno.serve(async (req) => {
 
     if (!webhookResponse.ok) {
       const errorText = await webhookResponse.text();
-      console.error('Z-API error:', webhookResponse.status, errorText);
+      console.error('WAHA error:', webhookResponse.status, errorText);
       const responseBody = {
         success: false,
         error: {
-          code: 'ZAPI_ERROR',
-          message: 'Erro ao consultar a Z-API para validação de número.'
+          code: 'PROVIDER_ERROR',
+          message: 'Erro ao consultar o WAHA para validação de número.'
         }
       };
       await logApiCall(supabase, {
@@ -320,7 +320,7 @@ Deno.serve(async (req) => {
         ipAddress,
         requestBody: { phone: cleanPhone },
         responseBody,
-        errorMessage: `Z-API error: ${webhookResponse.status}`,
+        errorMessage: `WAHA error: ${webhookResponse.status}`,
       });
       return new Response(
         JSON.stringify(responseBody),

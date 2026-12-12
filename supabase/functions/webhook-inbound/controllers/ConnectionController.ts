@@ -80,7 +80,7 @@ export async function processConnectionEvent(
           id: instance.id,
           name: instance.name,
           phone: newStatus === "connected" ? (eventBody?.phone || rawEvent.phone || instance.phone) : instance.phone,
-          provider: instance.provider || "z-api",
+          provider: instance.provider || "waha",
           user_id: instance.user_id
         });
       }

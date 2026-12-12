@@ -234,7 +234,7 @@ export function ExtractLeadsDialog({ open, onOpenChange }: Props) {
     setSelectedGroupJids(new Set());
 
     try {
-      const { data: proxyData, error: proxyError } = await supabase.functions.invoke("zapi-proxy", {
+      const { data: proxyData, error: proxyError } = await supabase.functions.invoke("whatsapp-proxy", {
         body: {
           instanceId: selectedInstance.id,
           endpoint: "/groups",
@@ -281,7 +281,7 @@ export function ExtractLeadsDialog({ open, onOpenChange }: Props) {
       setExtractProgress(Math.round(((gi) / selectedArr.length) * 100));
 
       try {
-        const { data: proxyData, error: proxyError } = await supabase.functions.invoke("zapi-proxy", {
+        const { data: proxyData, error: proxyError } = await supabase.functions.invoke("whatsapp-proxy", {
           body: {
             instanceId: selectedInstance.id,
             endpoint: `/group-members?groupId=${jid}`,

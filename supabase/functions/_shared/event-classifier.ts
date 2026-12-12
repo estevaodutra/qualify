@@ -33,8 +33,8 @@ export interface EventContext {
 // MAPAS DE EVENTOS
 // ═══════════════════════════════════════════════════════════════════════════════
 
-// Z-API direct event names (both old and new formats)
-const ZAPI_EVENT_MAP: Record<string, string> = {
+// Nomes de evento no formato genérico (n8n e formatos legados)
+const GENERIC_EVENT_MAP: Record<string, string> = {
   // New format
   "poll.vote": "poll_response",
   "message.ack": "message_status",
@@ -66,7 +66,7 @@ const ZAPI_EVENT_MAP: Record<string, string> = {
 
 // Message type mapping (both camelCase and lowercase)
 const MESSAGE_TYPE_MAP: Record<string, string> = {
-  // camelCase (Z-API message.received)
+  // camelCase (formato legado message.received)
   conversation: "text_message",
   extendedTextMessage: "text_message",
   imageMessage: "image_message",
@@ -115,10 +115,10 @@ const NOTIFICATION_MAP: Record<string, string> = {
 };
 
 // ═══════════════════════════════════════════════════════════════════════════════
-// CLASSIFICADOR PRINCIPAL - Z-API
+// CLASSIFICADOR PRINCIPAL - FORMATO GENÉRICO (n8n)
 // ═══════════════════════════════════════════════════════════════════════════════
 
-export function classifyZApiEvent(rawEvent: Record<string, unknown>): ClassificationResult {
+export function classifyGenericEvent(rawEvent: Record<string, unknown>): ClassificationResult {
   const event = rawEvent.event as string | undefined;
   const eventType = rawEvent.eventType as string | undefined;
   const rawType = rawEvent.type as string | undefined;
@@ -249,17 +249,17 @@ export function classifyZApiEvent(rawEvent: Record<string, unknown>): Classifica
   }
 
   // ─────────────────────────────────────────────────────────────────────────────
-  // REGRA 8: Mapeamento direto de evento Z-API
+  // REGRA 8: Mapeamento direto de evento (formato genérico)
   // ─────────────────────────────────────────────────────────────────────────────
-  if (eventName && ZAPI_EVENT_MAP[eventName]) {
-    const mapped = ZAPI_EVENT_MAP[eventName];
+  if (eventName && GENERIC_EVENT_MAP[eventName]) {
+    const mapped = GENERIC_EVENT_MAP[eventName];
     return {
       eventType: mapped,
       eventSubtype: eventName,
       classification: "identified",
       direction: mapped.includes("status") || mapped.includes("connection") ? "system" : detectDirection(body, rawEvent),
       confidence: "high",
-      matchedRule: "zapi_event_map",
+      matchedRule: "generic_event_map",
     };
   }
 
@@ -303,7 +303,7 @@ export function classifyZApiEvent(rawEvent: Record<string, unknown>): Classifica
   }
 
   // ─────────────────────────────────────────────────────────────────────────────
-  // REGRA 11: Texto via body.text.message (n8n Z-API format)
+  // REGRA 11: Texto via body.text.message (formato do n8n)
   // ─────────────────────────────────────────────────────────────────────────────
   const bodyText = body?.text as Record<string, unknown> | undefined;
   if (bodyText?.message !== undefined) {
@@ -429,7 +429,7 @@ export function classifyZApiEvent(rawEvent: Record<string, unknown>): Classifica
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
-// CLASSIFICADORES - WAHA, EVOLUTION & META
+// CLASSIFICADORES - WAHA & META
 // ═══════════════════════════════════════════════════════════════════════════════
 
 export function classifyWahaEvent(rawEvent: Record<string, unknown>): ClassificationResult {
@@ -469,40 +469,6 @@ export function classifyWahaEvent(rawEvent: Record<string, unknown>): Classifica
       direction: event.includes("ack") || event.includes("status") || event.includes("change") ? "system" : "inbound",
       confidence: "medium",
       matchedRule: "waha_event_map",
-    };
-  }
-
-  return {
-    eventType: "unknown",
-    eventSubtype: event || null,
-    classification: "pending",
-    direction: "system",
-    confidence: "low",
-    matchedRule: "no_match",
-  };
-}
-
-export function classifyEvolutionEvent(rawEvent: Record<string, unknown>): ClassificationResult {
-  const event = rawEvent.event as string | undefined;
-
-  const eventMap: Record<string, string> = {
-    "messages.upsert": "text_message",
-    "messages.update": "message_status",
-    "connection.update": "connection_status",
-    "qrcode.updated": "qrcode_update",
-    "groups.upsert": "group_update",
-    "groups.update": "group_update",
-    "presence.update": "chat_presence",
-  };
-
-  if (event && eventMap[event]) {
-    return {
-      eventType: eventMap[event],
-      eventSubtype: event,
-      classification: "identified",
-      direction: "system",
-      confidence: "medium",
-      matchedRule: "evolution_event_map",
     };
   }
 
@@ -566,16 +532,12 @@ export function classifyMetaEvent(rawEvent: Record<string, unknown>): Classifica
 
 export function classifyEvent(source: string, rawEvent: Record<string, unknown>): ClassificationResult {
   switch (source) {
-    case "z-api":
-      return classifyZApiEvent(rawEvent);
-    case "evolution":
-      return classifyEvolutionEvent(rawEvent);
     case "meta":
       return classifyMetaEvent(rawEvent);
     case "waha":
       return classifyWahaEvent(rawEvent);
     default:
-      return classifyZApiEvent(rawEvent);
+      return classifyGenericEvent(rawEvent);
   }
 }
 
@@ -610,11 +572,11 @@ export function extractContext(source: string, rawEvent: Record<string, unknown>
     };
   }
 
-  // Z-API context extraction works for most providers
-  return extractZApiContext(rawEvent);
+  // O extrator genérico cobre o formato do n8n e os formatos legados
+  return extractGenericContext(rawEvent);
 }
 
-function extractZApiContext(rawEvent: Record<string, unknown>): EventContext {
+function extractGenericContext(rawEvent: Record<string, unknown>): EventContext {
   const data = rawEvent.data as Record<string, unknown> | undefined;
   const key = (data?.key || rawEvent.key) as Record<string, unknown> | undefined;
   const body = (rawEvent.body || rawEvent.payload) as Record<string, unknown> | undefined;
@@ -655,7 +617,7 @@ function extractZApiContext(rawEvent: Record<string, unknown>): EventContext {
     rawEvent.participant_phone ||
     rawEvent.senderPhone ||
     body?.senderPhone ||
-    body?.participantPhone ||    // Z-API poll votes use this field
+    body?.participantPhone ||    // votos de enquete no formato legado
     wahaPayload?.participant ||
     wahaPayload?.author ||
     rawEvent.participant as string
@@ -689,7 +651,7 @@ function extractZApiContext(rawEvent: Record<string, unknown>): EventContext {
         }
       }
     } else {
-      // Fallback 1: rawEvent.participants array (Evolution API / other providers)
+      // Fallback 1: rawEvent.participants array (outros formatos)
       const participants = (rawEvent.participants || (body as Record<string, unknown>)?.participants) as unknown[] | undefined;
       const first = Array.isArray(participants) ? participants[0] : null;
       if (first) {
@@ -769,7 +731,7 @@ function extractZApiContext(rawEvent: Record<string, unknown>): EventContext {
     body?.id ||
     message?.id ||
     (message?.key as Record<string, unknown>)?.id ||
-    rawEvent.zapiMessageId
+    (rawEvent.providerMessageId || rawEvent.zapiMessageId)
   ) as string | null;
 
   // timestamp

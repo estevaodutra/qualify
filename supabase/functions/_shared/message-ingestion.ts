@@ -225,7 +225,7 @@ export class MessageIngestionService {
           rawEvent.media_url = rawMediaUrl;
         }
 
-        // Se a URL for remota (ex: WAHA, Z-API, Evolution, CDN) ou vier em base64, baixa/decodifica e salva no bucket público do Supabase
+        // Se a URL for remota (ex: WAHA, CDN) ou vier em base64, baixa/decodifica e salva no bucket público do Supabase
         if ((rawMediaUrl && (rawMediaUrl.startsWith("http://") || rawMediaUrl.startsWith("https://"))) || rawBase64) {
           try {
             // A key só é enviada ao host do WAHA (ver _shared/safe-media.ts); nunca fica fixa no código.

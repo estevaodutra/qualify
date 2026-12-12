@@ -17,7 +17,7 @@ interface ProviderSyncModalProps {
 }
 
 export function ProviderSyncModal({ isOpen, onClose, localInstances, onSyncSuccess }: ProviderSyncModalProps) {
-  const [provider, setProvider] = useState<string>("Z-API");
+  const [provider, setProvider] = useState<string>("WAHA");
   const [isFetching, setIsFetching] = useState(false);
   const [providerInstances, setProviderInstances] = useState<any[]>([]);
   const [hasFetched, setHasFetched] = useState(false);
@@ -96,7 +96,7 @@ export function ProviderSyncModal({ isOpen, onClose, localInstances, onSyncSucce
       const { error } = await supabase.from("instances").update({
         external_instance_id: pId,
         external_instance_token: pInst.externalToken || pInst["externa Token"] || pInst.token || null,
-        provider: provider.toUpperCase() === "Z-API" ? "Z-API" : "WAHA",
+        provider: "WAHA",
         status: "connected",
         ...(pInst.phone ? { phone: String(pInst.phone).replace(/\D/g, "") } : {})
       }).eq("id", localIdToLink);
@@ -121,7 +121,7 @@ export function ProviderSyncModal({ isOpen, onClose, localInstances, onSyncSucce
             Sincronizar Instâncias do Provedor
           </DialogTitle>
           <DialogDescription>
-            Busque todas as conexões existentes no Z-API ou WAHA e atrele às instâncias criadas aqui no painel.
+            Busque todas as conexões existentes no WAHA e atrele às instâncias criadas aqui no painel.
           </DialogDescription>
         </DialogHeader>
 
@@ -133,7 +133,6 @@ export function ProviderSyncModal({ isOpen, onClose, localInstances, onSyncSucce
                 <SelectValue placeholder="Selecione o provedor" />
               </SelectTrigger>
               <SelectContent>
-                <SelectItem value="Z-API">Z-API</SelectItem>
                 <SelectItem value="WAHA">WAHA</SelectItem>
               </SelectContent>
             </Select>

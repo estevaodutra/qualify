@@ -1,5 +1,5 @@
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.49.4";
-import { fetchZApi } from "../_shared/n8n-router.ts";
+import { callWhatsAppProvider } from "../_shared/n8n-router.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -90,7 +90,7 @@ Deno.serve(async (req) => {
 
     let rawMetadata: any = null;
     try {
-      const resp = await fetchZApi(
+      const resp = await callWhatsAppProvider(
         instance.external_instance_id,
         instance.external_instance_token,
         `/group-info?groupId=${encodeURIComponent(normalizedJid)}`,
@@ -117,7 +117,7 @@ Deno.serve(async (req) => {
       console.warn(`[sync-group-info] Error fetching group metadata:`, e.message);
     }
 
-    // Normalizar retorno de diferentes provedores (WAHA / Z-API / Evolution / Baileys / n8n)
+    // Normalizar retorno de diferentes provedores (WAHA / Baileys / n8n)
     let metaObj = Array.isArray(rawMetadata) ? rawMetadata[0] : (rawMetadata || {});
     if (metaObj.group) metaObj = metaObj.group;
     else if (metaObj.data) metaObj = metaObj.data;

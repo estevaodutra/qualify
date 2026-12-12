@@ -30,7 +30,7 @@ export function GroupPromoteAdminModal({ instanceId, groupId, participants, onSu
     if (!selectedPhone) return;
     setLoading(true);
     try {
-      const { error } = await supabase.functions.invoke("zapi-proxy", {
+      const { error } = await supabase.functions.invoke("whatsapp-proxy", {
         body: { instanceId, endpoint: "/add-admin", method: "POST", body: { phone: groupId, phones: [selectedPhone] } },
       });
       if (error) throw error;
