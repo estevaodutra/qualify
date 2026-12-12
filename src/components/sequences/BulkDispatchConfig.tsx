@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { Megaphone, Users, Tag, ShieldCheck } from "lucide-react";
+import { Megaphone, Users, Tag, ShieldCheck, Folder, ChevronRight } from "lucide-react";
 import { supabase } from "@/integrations/supabase/client";
 import { useCompany } from "@/contexts/CompanyContext";
 import { Input } from "@/components/ui/input";
@@ -15,8 +15,8 @@ interface BulkDispatchConfigProps {
   onChange: (updates: Record<string, unknown>) => void;
 }
 
-// Config do bloco "Disparo em massa": escolhe um público (membros de campanhas
-// de grupo ou leads com tags) e o fluxo que cada lead vai receber. Na execução,
+// Config do bloco "Disparo em massa": escolhe um público (membros dos grupos /
+// pastas da página Groups, ou leads com tags) e o fluxo que cada lead vai receber. Na execução,
 // o execute-message cria um disparo (broadcast_campaigns) com esse público e o
 // motor de disparos manda 1 por vez com intervalo aleatório anti-ban.
 export function BulkDispatchConfig({ config, onChange }: BulkDispatchConfigProps) {
@@ -30,16 +30,36 @@ export function BulkDispatchConfig({ config, onChange }: BulkDispatchConfigProps
   const minDelayMinutes = Math.round(((config.minDelaySeconds as number) ?? 180) / 60);
   const maxDelayMinutes = Math.round(((config.maxDelaySeconds as number) ?? 300) / 60);
 
-  const { data: groupCampaigns = [] } = useQuery({
-    queryKey: ["bulk_dispatch_group_campaigns", activeCompanyId],
+  const groupFolderIds = (config.groupFolderIds as string[]) || [];
+
+  // Mesmos grupos e pastas da página Groups: cada grupo é uma linha de
+  // group_campaigns cadastrada no CRM (flag no config ou atribuída a uma pasta)
+  // e as pastas vêm de group_folders / group_folder_assignments.
+  const { data: groupsData = { folders: [], groups: [] } } = useQuery({
+    queryKey: ["bulk_dispatch_group_folders", activeCompanyId],
+    enabled: !!activeCompanyId,
     queryFn: async () => {
-      let query = supabase.from("group_campaigns").select("id, name").order("name", { ascending: true });
-      if (activeCompanyId) query = query.eq("company_id", activeCompanyId);
-      const { data, error } = await query;
-      if (error) throw error;
-      return (data || []) as { id: string; name: string }[];
+      const [foldersRes, assignRes, groupsRes] = await Promise.all([
+        supabase.from("group_folders" as any).select("id, name, color, position").eq("company_id", activeCompanyId!).order("position", { ascending: true }),
+        supabase.from("group_folder_assignments" as any).select("group_id, folder_id").eq("company_id", activeCompanyId!),
+        supabase.from("group_campaigns").select("id, name, group_name, group_jid, config").eq("company_id", activeCompanyId!),
+      ]);
+      const folderOf = new Map<string, string>();
+      ((assignRes.data || []) as any[]).forEach((a) => { if (a.group_id && a.folder_id) folderOf.set(a.group_id, a.folder_id); });
+      const groups = ((groupsRes.data || []) as any[])
+        .filter((g) => {
+          const cfg = g.config || {};
+          return !!g.group_jid && (cfg.is_crm_group === true || cfg.registered_in_crm === true || folderOf.has(g.id));
+        })
+        .map((g) => ({ id: g.id as string, name: (g.group_name || g.name || "Grupo WhatsApp") as string, folderId: folderOf.get(g.id) || null }))
+        .sort((a, b) => a.name.localeCompare(b.name, "pt-BR", { numeric: true, sensitivity: "base" }));
+      const folders = ((foldersRes.data || []) as any[]).map((f) => ({ id: f.id as string, name: f.name as string, color: (f.color || "#6366f1") as string }));
+      return { folders, groups };
     },
   });
+  const groupCampaigns = groupsData.groups;
+  const [groupSearch, setGroupSearch] = useState("");
+  const [expandedFolders, setExpandedFolders] = useState<Record<string, boolean>>({});
 
   const { data: companyTags = [] } = useQuery({
     queryKey: ["bulk_dispatch_tags", activeCompanyId],
@@ -78,13 +98,30 @@ export function BulkDispatchConfig({ config, onChange }: BulkDispatchConfigProps
     [companyTags, tagSearch],
   );
 
+  // Nome curto para o card do canvas: pastas primeiro, depois grupos avulsos.
+  const audienceNames = (folderIds: string[], groupIds: string[]) => [
+    ...groupsData.folders.filter((f) => folderIds.includes(f.id)).map((f) => `📁 ${f.name}`),
+    ...groupCampaigns.filter((g) => groupIds.includes(g.id)).map((g) => g.name),
+  ];
+
   const toggleGroupCampaign = (id: string) => {
     const next = groupCampaignIds.includes(id) ? groupCampaignIds.filter((g) => g !== id) : [...groupCampaignIds, id];
-    onChange({
-      groupCampaignIds: next,
-      groupCampaignNames: groupCampaigns.filter((g) => next.includes(g.id)).map((g) => g.name),
-    });
+    onChange({ groupCampaignIds: next, groupCampaignNames: audienceNames(groupFolderIds, next) });
   };
+
+  // Selecionar a pasta inteira inclui também os grupos que entrarem nela depois.
+  const toggleFolder = (id: string) => {
+    const next = groupFolderIds.includes(id) ? groupFolderIds.filter((f) => f !== id) : [...groupFolderIds, id];
+    onChange({ groupFolderIds: next, groupCampaignNames: audienceNames(next, groupCampaignIds) });
+  };
+
+  const searchTerm = groupSearch.trim().toLowerCase();
+  const folderSections = [
+    ...groupsData.folders.map((f) => ({ ...f, groups: groupCampaigns.filter((g) => g.folderId === f.id) })),
+    { id: "__none", name: "Sem pasta", color: "#94a3b8", groups: groupCampaigns.filter((g) => !g.folderId) },
+  ]
+    .map((s) => ({ ...s, groups: searchTerm ? s.groups.filter((g) => g.name.toLowerCase().includes(searchTerm)) : s.groups }))
+    .filter((s) => s.groups.length > 0 || (s.id !== "__none" && !searchTerm));
 
   const toggleTag = (tag: string) => {
     onChange({ tags: tags.includes(tag) ? tags.filter((t) => t !== tag) : [...tags, tag] });
@@ -118,7 +155,7 @@ export function BulkDispatchConfig({ config, onChange }: BulkDispatchConfigProps
         <Label className="text-xs font-semibold text-slate-700">Público</Label>
         <div className="grid grid-cols-2 gap-2">
           {[
-            { value: "group_campaign", label: "Membros de grupos", icon: Users },
+            { value: "group_campaign", label: "Grupos da Qualify", icon: Users },
             { value: "tags", label: "Leads com tags", icon: Tag },
           ].map((opt) => (
             <button
@@ -143,27 +180,86 @@ export function BulkDispatchConfig({ config, onChange }: BulkDispatchConfigProps
         <div className="space-y-3">
           <div className="space-y-2">
             <div className="flex items-center justify-between">
-              <Label className="text-xs font-semibold text-slate-700">Campanhas de grupo</Label>
-              <span className="text-[11px] text-slate-400">{groupCampaignIds.length} selecionada(s)</span>
+              <Label className="text-xs font-semibold text-slate-700">Pastas e grupos</Label>
+              <span className="text-[11px] text-slate-400">
+                {groupFolderIds.length} pasta(s) · {groupCampaignIds.length} grupo(s)
+              </span>
             </div>
-            <div className="max-h-48 overflow-y-auto border border-slate-200 rounded-xl p-2 space-y-1 bg-slate-50/50">
-              {groupCampaigns.length === 0 ? (
-                <p className="text-[11px] text-slate-400 p-2 text-center">Nenhuma campanha de grupo encontrada.</p>
+            <Input
+              placeholder="Buscar grupo..."
+              value={groupSearch}
+              onChange={(e) => setGroupSearch(e.target.value)}
+              className="h-8 text-xs rounded-xl"
+            />
+            <div className="max-h-72 overflow-y-auto border border-slate-200 rounded-xl p-2 space-y-1 bg-slate-50/50">
+              {folderSections.length === 0 ? (
+                <p className="text-[11px] text-slate-400 p-2 text-center">
+                  {groupCampaigns.length === 0 ? "Nenhum grupo cadastrado na página Groups." : "Nenhum grupo encontrado."}
+                </p>
               ) : (
-                groupCampaigns.map((g) => (
-                  <div
-                    key={g.id}
-                    onClick={() => toggleGroupCampaign(g.id)}
-                    className="flex items-center justify-between p-1.5 rounded-lg hover:bg-slate-100 cursor-pointer text-xs"
-                  >
-                    <span className="font-medium text-slate-700">{g.name}</span>
-                    <Checkbox checked={groupCampaignIds.includes(g.id)} className="pointer-events-none" />
-                  </div>
-                ))
+                folderSections.map((section) => {
+                  const isFolder = section.id !== "__none";
+                  const folderSelected = isFolder && groupFolderIds.includes(section.id);
+                  const expanded = !!searchTerm || !!expandedFolders[section.id];
+                  return (
+                    <div key={section.id} className="rounded-lg">
+                      <div className="flex items-center gap-1.5 p-1.5 rounded-lg hover:bg-slate-100 text-xs">
+                        <button
+                          type="button"
+                          onClick={() => setExpandedFolders((prev) => ({ ...prev, [section.id]: !prev[section.id] }))}
+                          className="flex items-center gap-1.5 flex-1 min-w-0 text-left"
+                        >
+                          <ChevronRight className={cn("h-3.5 w-3.5 text-slate-400 transition-transform shrink-0", expanded && "rotate-90")} />
+                          <Folder className="h-3.5 w-3.5 shrink-0" style={{ color: section.color }} />
+                          <span className="font-semibold text-slate-700 truncate">{section.name}</span>
+                          <span className="text-[10px] text-slate-400 shrink-0">({section.groups.length})</span>
+                        </button>
+                        {isFolder && (
+                          <div
+                            onClick={() => toggleFolder(section.id)}
+                            className="flex items-center gap-1.5 cursor-pointer shrink-0"
+                            title="Selecionar a pasta inteira (inclui grupos adicionados depois)"
+                          >
+                            <span className="text-[10px] text-slate-500">Pasta inteira</span>
+                            <Checkbox checked={folderSelected} className="pointer-events-none" />
+                          </div>
+                        )}
+                      </div>
+                      {expanded && (
+                        <div className="ml-5 border-l border-slate-200 pl-2 space-y-0.5">
+                          {section.groups.length === 0 ? (
+                            <p className="text-[11px] text-slate-400 p-1.5">Pasta vazia.</p>
+                          ) : (
+                            section.groups.map((g) => {
+                              const coveredByFolder = folderSelected;
+                              return (
+                                <div
+                                  key={g.id}
+                                  onClick={() => { if (!coveredByFolder) toggleGroupCampaign(g.id); }}
+                                  className={cn(
+                                    "flex items-center justify-between p-1.5 rounded-lg text-xs",
+                                    coveredByFolder ? "opacity-60 cursor-default" : "hover:bg-slate-100 cursor-pointer",
+                                  )}
+                                >
+                                  <span className="font-medium text-slate-700 truncate">{g.name}</span>
+                                  <Checkbox
+                                    checked={coveredByFolder || groupCampaignIds.includes(g.id)}
+                                    className="pointer-events-none"
+                                  />
+                                </div>
+                              );
+                            })
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })
               )}
             </div>
             <p className="text-[11px] text-slate-500 leading-relaxed">
-              Usa os membros ativos sincronizados de cada campanha (página Groups).
+              Mesmos grupos e pastas da página Groups. Usa os membros ativos sincronizados de cada grupo.
+              Marque a pasta inteira ou abra a pasta e escolha grupos.
             </p>
           </div>
           <div className="flex items-start justify-between gap-3 rounded-xl border border-slate-200 bg-white p-3">

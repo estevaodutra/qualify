@@ -305,7 +305,8 @@ export function getDefaultConfigForBlock(blockType: string): Record<string, unkn
     };
     case "bulk_dispatch": return {
       audienceSource: "group_campaign", // "group_campaign" | "tags"
-      groupCampaignIds: [],
+      groupFolderIds: [], // pastas da página Groups (inclui grupos que entrarem depois)
+      groupCampaignIds: [], // grupos avulsos da página Groups (group_campaigns.id)
       groupCampaignNames: [],
       tags: [],
       tagMatchMode: "ANY", // "ANY" | "ALL"
