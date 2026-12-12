@@ -1,5 +1,5 @@
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.49.4";
-import { fetchZApi } from "../_shared/n8n-router.ts";
+import { callWhatsAppProvider } from "../_shared/n8n-router.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -59,19 +59,19 @@ Deno.serve(async (req) => {
 
     // Update Profile Name
     if (config.name) {
-      const res = await fetchZApi(instance, "/profile-name", "PUT", { value: config.name });
+      const res = await callWhatsAppProvider(instance, "/profile-name", "PUT", { value: config.name });
       results.push({ action: "name", success: res.ok, data: await res.text().catch(() => null) });
     }
 
     // Update Profile Status (About)
     if (config.status) {
-      const res = await fetchZApi(instance, "/profile-status", "PUT", { value: config.status });
+      const res = await callWhatsAppProvider(instance, "/profile-status", "PUT", { value: config.status });
       results.push({ action: "status", success: res.ok, data: await res.text().catch(() => null) });
     }
 
     // Update Profile Picture
     if (config.photoUrl) {
-      const res = await fetchZApi(instance, "/profile-picture", "PUT", { image: config.photoUrl });
+      const res = await callWhatsAppProvider(instance, "/profile-picture", "PUT", { image: config.photoUrl });
       results.push({ action: "picture", success: res.ok, data: await res.text().catch(() => null) });
     }
 
@@ -85,7 +85,7 @@ Deno.serve(async (req) => {
       if (config.businessWebsite) businessPayload.websites = [config.businessWebsite];
 
       if (Object.keys(businessPayload).length > 0) {
-        const res = await fetchZApi(instance, "/business-profile", "PUT", businessPayload);
+        const res = await callWhatsAppProvider(instance, "/business-profile", "PUT", businessPayload);
         results.push({ action: "business", success: res.ok, data: await res.text().catch(() => null) });
       }
     }

@@ -40,7 +40,7 @@ export function GroupCreateModal({ instanceId, onSuccess, children }: GroupCreat
   const handleSubmit = async () => {
     setLoading(true);
     try {
-      const { data, error } = await supabase.functions.invoke("zapi-proxy", {
+      const { data, error } = await supabase.functions.invoke("whatsapp-proxy", {
         body: {
           instanceId,
           endpoint: "/create-group",

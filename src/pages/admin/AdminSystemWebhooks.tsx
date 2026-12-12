@@ -229,7 +229,7 @@ export default function AdminSystemWebhooks() {
               name: instanceRow?.name || "Atendimento Principal",
               phone_number: instanceRow?.phone || "5511999998888",
               status: eventId.split('.')[1],
-              provider: instanceRow?.provider || "z-api"
+              provider: instanceRow?.provider || "waha"
             }
           };
 

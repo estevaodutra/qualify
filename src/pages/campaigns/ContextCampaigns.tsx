@@ -122,7 +122,7 @@ const ContextCampaigns = () => {
     
     setIsListingGroups(true);
     try {
-      const { data: proxyData, error: proxyError } = await supabase.functions.invoke("zapi-proxy", {
+      const { data: proxyData, error: proxyError } = await supabase.functions.invoke("whatsapp-proxy", {
         body: {
           instanceId: instance.id,
           endpoint: "/groups",

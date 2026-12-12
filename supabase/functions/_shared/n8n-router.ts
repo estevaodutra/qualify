@@ -1,11 +1,12 @@
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.49.4";
+import { normalizeGroupJids, normalizeTarget } from "./whatsapp-target.ts";
 
 export interface RoutedRequest {
   url: string;
   action: string;
 }
 
-export function routeZApiRequest(endpoint: string, method: string, requestBody: any): RoutedRequest {
+export function routeProviderRequest(endpoint: string, method: string, requestBody: any): RoutedRequest {
   const cleanEndpoint = endpoint.split("?")[0].toLowerCase();
 
   // 1. Status Management (evaluated first to prevent /send- shadowing)
@@ -179,41 +180,6 @@ export function routeZApiRequest(endpoint: string, method: string, requestBody: 
   };
 }
 
-function normalizeGroupJids(obj: any, provider: string = "z_api"): any {
-  if (obj === null || obj === undefined) return obj;
-  if (typeof obj === "string") {
-    const isWaha = provider === "waha";
-    if (isWaha) {
-      // Para o WAHA: grupos NUNCA devem ter sufixo -group, sempre @g.us!
-      if (obj.includes("-group")) {
-        return obj.replace("-group", "@g.us");
-      }
-      return obj;
-    } else {
-      // Para Z-API legado:
-      if (obj.includes("@g.us")) {
-        const clean = obj.replace("@g.us", "").replace(/\D/g, "");
-        // Grupos reais começam com 1203, têm mais de 15 dígitos ou contêm hífen de criação
-        if (clean.startsWith("1203") || clean.length > 15 || obj.split("@g.us")[0].includes("-")) {
-          return obj.replace("@g.us", "-group");
-        }
-        return clean;
-      }
-      return obj;
-    }
-  }
-  if (Array.isArray(obj)) {
-    return obj.map((item) => normalizeGroupJids(item, provider));
-  }
-  if (typeof obj === "object") {
-    const copy: Record<string, any> = {};
-    for (const key of Object.keys(obj)) {
-      copy[key] = normalizeGroupJids(obj[key], provider);
-    }
-    return copy;
-  }
-  return obj;
-}
 
 function getCategoryKeyForEndpoint(endpoint: string): string {
   const cleanEndpoint = endpoint.split("?")[0].toLowerCase();
@@ -277,7 +243,7 @@ function getCategoryKeyForEndpoint(endpoint: string): string {
   return "instance";
 }
 
-export async function fetchZApi(
+export async function callWhatsAppProvider(
   instanceId: string,
   instanceToken: string,
   endpoint: string,
@@ -310,9 +276,10 @@ export async function fetchZApi(
   }
 
   // Route to the correct n8n endpoint
-  const routed = routeZApiRequest(endpoint, method, content);
+  const routed = routeProviderRequest(endpoint, method, content);
 
-  let actualProvider = "z_api";
+  // WAHA é o único provedor (Z-API e Evolution foram removidos). O n8n recebe sempre "waha".
+  const actualProvider = "waha";
   let webhookUrl = "";
   let instanceName = "";
   let resolvedInstanceId = instanceId;
@@ -339,13 +306,6 @@ export async function fetchZApi(
       const instance = instances && instances.length > 0 ? instances[0] : null;
 
       if (instance) {
-        const prov = (instance.provider || "").toLowerCase();
-        if (prov.includes("waha")) actualProvider = "waha";
-        else if (prov.includes("evolution")) actualProvider = "evolution";
-        else if (prov.includes("meta")) actualProvider = "meta";
-        else if (prov.includes("z-api") || prov.includes("z_api") || prov.includes("zapi")) actualProvider = "z_api";
-        else if (instance.provider) actualProvider = instance.provider.toLowerCase().replace(/[^a-z0-9_]/g, "_");
-
         instanceName = instance.name || "";
         resolvedInstanceId = instance.external_instance_id || instance.id || instanceId;
         resolvedInstanceToken = instance.external_instance_token || instanceToken;
@@ -371,31 +331,12 @@ export async function fetchZApi(
   }
 
   // Normalizar JIDs de grupo de acordo com o provedor (WAHA sempre @g.us, nunca -group)
-  content = normalizeGroupJids(content, actualProvider);
+  content = normalizeGroupJids(content);
 
-  // Identificar se o alvo é um grupo real ou mensagem individual
-  const isActualGroup = (val: string) => {
-    if (!val) return false;
-    if (val.includes("@s.whatsapp.net") || val.includes("@c.us")) return false;
-    if (val.includes("@g.us") || val.includes("-group")) {
-      const clean = val.replace("-group", "").replace("@g.us", "").replace(/\D/g, "");
-      return clean.startsWith("1203") || clean.length > 15 || val.split(/[@-]/)[0].includes("-");
-    }
-    const clean = val.replace(/\D/g, "");
-    return clean.startsWith("1203") || clean.length > 15;
-  };
-
+  // Grupo vai como <dígitos>@g.us; contato, só com os dígitos (ver _shared/whatsapp-target.ts).
   const rawTarget = String(content?.chatId || content?.phone || "");
-  const isGroup = isActualGroup(rawTarget);
-
-  let targetChatId = rawTarget;
-  if (isGroup) {
-    const cleanGroupDigits = rawTarget.replace("-group", "").replace("@g.us", "").replace(/\D/g, "");
-    targetChatId = actualProvider === "waha" ? `${cleanGroupDigits}@g.us` : (rawTarget.includes("@g.us") ? rawTarget : `${cleanGroupDigits}@g.us`);
-  } else if (rawTarget) {
-    // Para mensagem normal/individual: estritamente dígitos puros, NUNCA @c.us nem prefixo @
-    targetChatId = rawTarget.replace("@s.whatsapp.net", "").replace("@c.us", "").replace("-group", "").replace("@g.us", "").replace(/\D/g, "");
-  }
+  const { isGroup, target: normalizedTarget } = normalizeTarget(rawTarget);
+  const targetChatId = rawTarget ? normalizedTarget : rawTarget;
 
   const targetUrl = webhookUrl || routed.url;
   

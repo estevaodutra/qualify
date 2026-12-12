@@ -961,7 +961,7 @@ response = requests.get(
             name: "externalInstanceId",
             type: "string",
             required: false,
-            description: "ID da instância no provedor externo (Z-API, Evolution, etc)"
+            description: "ID da instância no provedor externo (WAHA)"
           },
           {
             name: "externalInstanceToken",
@@ -1418,7 +1418,7 @@ response = requests.post(
             name: "message_id",
             type: "string",
             required: true,
-            description: "ID da mensagem da enquete (ou zaap_id retornado pela Z-API)"
+            description: "ID da mensagem da enquete (ou o id retornado pelo WAHA)"
           },
           {
             name: "instance_id",
@@ -1840,7 +1840,7 @@ response = requests.post(
         id: "phone-validation",
         method: "POST",
         path: "/phone-validation",
-        description: "Verifica se um número de telefone possui WhatsApp ativo. Utiliza automaticamente uma instância conectada da sua conta para fazer a validação via Z-API.",
+        description: "Verifica se um número de telefone possui WhatsApp ativo. Utiliza automaticamente uma instância conectada da sua conta para fazer a validação via WAHA.",
         attributes: [
           {
             name: "phone",
@@ -2747,7 +2747,7 @@ response = requests.post(
             name: "source",
             type: "string",
             required: false,
-            description: "A origem da mensagem (ex: n8n, waha, evolution)."
+            description: "A origem da mensagem (ex: n8n, waha)."
           },
           {
             name: "type",

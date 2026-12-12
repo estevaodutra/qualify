@@ -931,8 +931,8 @@ Deno.serve(async (req) => {
                 error_message: result.ok ? null : `HTTP ${result.status}`,
                 payload: {
                   ...payload,
-                  zapiUrl: result.requestUrl,
-                  zapiBody: result.requestBody,
+                  providerUrl: result.requestUrl,
+                  providerBody: result.requestBody,
                   curl: result.curl,
                 } as any,
                 provider_response: responseData,
@@ -1185,8 +1185,8 @@ Deno.serve(async (req) => {
                   error_message: result.ok ? null : `HTTP ${result.status}`,
                   payload: {
                     ...payload,
-                    zapiUrl: result.requestUrl,
-                    zapiBody: result.requestBody,
+                    providerUrl: result.requestUrl,
+                    providerBody: result.requestBody,
                     curl: result.curl,
                   } as any,
                   provider_response: responseData,

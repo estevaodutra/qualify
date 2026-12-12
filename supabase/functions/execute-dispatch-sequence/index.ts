@@ -508,8 +508,8 @@ Deno.serve(async (req) => {
                 response_time_ms: responseTimeMs,
                 payload: {
                   ...payload,
-                  zapiUrl: result.requestUrl,
-                  zapiBody: result.requestBody,
+                  providerUrl: result.requestUrl,
+                  providerBody: result.requestBody,
                   curl: result.curl,
                 } as any,
               });

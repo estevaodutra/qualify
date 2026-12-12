@@ -1,5 +1,5 @@
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
-import { getInstanceStatus, registerZApiWebhooks } from "../_shared/whatsapp-client.ts";
+import { getInstanceStatus, registerProviderWebhooks } from "../_shared/whatsapp-client.ts";
 import { triggerSystemWebhook } from "../_shared/system-webhook.ts";
 
 const corsHeaders = {
@@ -61,21 +61,21 @@ Deno.serve(async (req) => {
 
     console.log(`Found ${instances.length} instances to refresh`);
 
-    // Fetch status directly from Z-API for each instance
+    // Fetch status directly from WAHA for each instance
     const results = [];
     const isManualRequest = instanceIdsToRefresh.length > 0;
     
     for (const inst of instances) {
       try {
-        const zapiStatus = await getInstanceStatus(inst, isManualRequest);
+        const providerStatus = await getInstanceStatus(inst, isManualRequest);
         results.push({
           id: inst.external_instance_id,
-          connected: zapiStatus.connected || false,
-          paymentStatus: zapiStatus.paymentStatus || "ACTIVE",
-          due: zapiStatus.due || new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString(),
-          returnedId: zapiStatus.returnedId,
-          returnedToken: zapiStatus.returnedToken,
-          phone: zapiStatus.phone || null,
+          connected: providerStatus.connected || false,
+          paymentStatus: providerStatus.paymentStatus || "ACTIVE",
+          due: providerStatus.due || new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString(),
+          returnedId: providerStatus.returnedId,
+          returnedToken: providerStatus.returnedToken,
+          phone: providerStatus.phone || null,
         });
       } catch (err: any) {
         console.warn(`[status-refresh] Network/timeout check for ${inst.name}:`, err.message);
@@ -90,7 +90,7 @@ Deno.serve(async (req) => {
       }
     }
 
-    console.log(`Z-API status check returned ${results.length} results`);
+    console.log(`WAHA status check returned ${results.length} results`);
 
     let updatedCount = 0;
 
@@ -145,7 +145,7 @@ Deno.serve(async (req) => {
           id: instance.id,
           name: instance.name,
           phone: newStatus === "connected" ? effectivePhone : instance.phone,
-          provider: instance.provider || "z-api",
+          provider: instance.provider || "waha",
           user_id: instance.user_id
         });
       }

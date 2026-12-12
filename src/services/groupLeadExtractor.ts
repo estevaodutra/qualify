@@ -51,7 +51,7 @@ function normalizePhone(rawPhone: any): string | null {
 }
 
 /**
- * Busca os participantes de múltiplos grupos através da Z-API (ou da base de group_members),
+ * Busca os participantes de múltiplos grupos através do WAHA (ou da base de group_members),
  * ignora os administradores conforme solicitado, faz o upsert na tabela de `leads` (CRM)
  * e retorna os leads gerados/atualizados prontos para audiência de disparo.
  */
@@ -106,10 +106,10 @@ export async function extractAndSaveGroupLeadsToCRM(options: ExtractGroupMembers
 
     let rawParticipants: any[] = [];
 
-    // Tentar via zapi-proxy primeiro
+    // Tentar via whatsapp-proxy primeiro
     if (instanceId) {
       try {
-        const { data: proxyData, error: proxyError } = await supabase.functions.invoke("zapi-proxy", {
+        const { data: proxyData, error: proxyError } = await supabase.functions.invoke("whatsapp-proxy", {
           body: {
             instanceId,
             endpoint: `/group-members?groupId=${grp.groupJid}`,
@@ -134,11 +134,11 @@ export async function extractAndSaveGroupLeadsToCRM(options: ExtractGroupMembers
           }
         }
       } catch (e) {
-        console.warn(`[extractAndSaveGroupLeadsToCRM] zapi-proxy error for ${grp.groupJid}:`, e);
+        console.warn(`[extractAndSaveGroupLeadsToCRM] whatsapp-proxy error for ${grp.groupJid}:`, e);
       }
     }
 
-    // Se a Z-API não retornou ou deu falha de rede, buscar na base local de group_members se existir
+    // Se o WAHA não retornou ou deu falha de rede, buscar na base local de group_members se existir
     if (rawParticipants.length === 0) {
       try {
         const { data: localMembers } = await supabase

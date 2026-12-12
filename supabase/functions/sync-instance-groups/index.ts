@@ -1,5 +1,5 @@
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.49.4";
-import { fetchZApi } from "../_shared/n8n-router.ts";
+import { callWhatsAppProvider } from "../_shared/n8n-router.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -19,7 +19,7 @@ function sanitizeTextNoSurrogates(text: string | null | undefined): string | nul
 }
 
 /**
- * Robust extraction of phone number and @lid from any WAHA / Z-API / Evolution / Baileys participant object
+ * Robust extraction of phone number and @lid from any WAHA / Baileys participant object
  */
 function extractPhoneAndLid(p: any): { phone: string | null; lid: string | null } {
   if (!p) return { phone: null, lid: null };
@@ -46,7 +46,7 @@ function extractPhoneAndLid(p: any): { phone: string | null; lid: string | null 
 }
 
 /**
- * Universal group objects extractor to handle all WAHA / Z-API / Evolution / Baileys response formats.
+ * Universal group objects extractor to handle all WAHA / Baileys response formats.
  */
 function extractGroupObjects(rawJson: any): any[] {
   if (!rawJson) return [];
@@ -325,7 +325,7 @@ Deno.serve(async (req) => {
     if (singleGroupJid) {
       console.log(`[sync-instance-groups] Invoking n8n /group-info for single group JID: ${singleGroupJid}`);
       try {
-        const respInfo = await fetchZApi(
+        const respInfo = await callWhatsAppProvider(
           instance.external_instance_id,
           instance.external_instance_token,
           "/group-info",
@@ -364,7 +364,7 @@ Deno.serve(async (req) => {
       let rawChats: any[] = [];
 
       try {
-        const resp = await fetchZApi(
+        const resp = await callWhatsAppProvider(
           instance.external_instance_id,
           instance.external_instance_token,
           "/group/list",
@@ -389,7 +389,7 @@ Deno.serve(async (req) => {
 
       if (rawChats.length === 0) {
         try {
-          const respFallback = await fetchZApi(
+          const respFallback = await callWhatsAppProvider(
             instance.external_instance_id,
             instance.external_instance_token,
             "/chats",

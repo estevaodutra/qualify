@@ -1,5 +1,5 @@
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
-import { fetchZApi } from "../_shared/n8n-router.ts";
+import { callWhatsAppProvider } from "../_shared/n8n-router.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -71,21 +71,21 @@ Deno.serve(async (req) => {
 
         // Perform updates
         if (campaign.group_name) {
-          await fetchZApi(extId, extToken, "/update-group-name", "POST", {
+          await callWhatsAppProvider(extId, extToken, "/update-group-name", "POST", {
             phone: jid,
             groupName: campaign.group_name,
           }, { "Client-Token": Deno.env.get("CLIENT_TOKEN") || "" });
         }
 
         if (campaign.group_description) {
-          await fetchZApi(extId, extToken, "/update-group-description", "POST", {
+          await callWhatsAppProvider(extId, extToken, "/update-group-description", "POST", {
             phone: jid,
             description: campaign.group_description,
           }, { "Client-Token": Deno.env.get("CLIENT_TOKEN") || "" });
         }
 
         if (campaign.group_photo_url) {
-          await fetchZApi(extId, extToken, "/update-group-photo", "POST", {
+          await callWhatsAppProvider(extId, extToken, "/update-group-photo", "POST", {
             phone: jid,
             image: campaign.group_photo_url,
           }, { "Client-Token": Deno.env.get("CLIENT_TOKEN") || "" });
@@ -101,7 +101,7 @@ Deno.serve(async (req) => {
             settingsPayload.adminOnlySettings = campaign.edit_permission === "admins";
           }
 
-          await fetchZApi(extId, extToken, "/update-group-settings", "POST", settingsPayload, { "Client-Token": Deno.env.get("CLIENT_TOKEN") || "" });
+          await callWhatsAppProvider(extId, extToken, "/update-group-settings", "POST", settingsPayload, { "Client-Token": Deno.env.get("CLIENT_TOKEN") || "" });
         }
 
         // Complete task

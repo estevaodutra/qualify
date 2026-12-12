@@ -65,18 +65,18 @@ Deno.serve(async (req) => {
     console.log(`[sync] ${dbPhoneMap.size} active members in DB`);
 
     // 3. Normalize groupJid to "-group" format (n8n expects this format, not @g.us)
-    const zapiGroupJid = groupJid.includes("@g.us")
+    const providerGroupJid = groupJid.includes("@g.us")
       ? groupJid.replace("@g.us", "-group")
       : groupJid;
 
     let raw: any = null;
     try {
       raw = await groupGetMembers(inst, groupJid);
-      console.log(`[sync] Z-API group members retrieved: ${raw?.length || 0} members`);
+      console.log(`[sync] WAHA group members retrieved: ${raw?.length || 0} members`);
     } catch (e: any) {
-      console.error(`[sync] Z-API error: ${e.message}`);
+      console.error(`[sync] WAHA error: ${e.message}`);
       return new Response(
-        JSON.stringify({ success: false, error: `Z-API error: ${e.message}` }),
+        JSON.stringify({ success: false, error: `WAHA error: ${e.message}` }),
         { status: 502, headers: { ...corsHeaders, "Content-Type": "application/json" } }
       );
     }

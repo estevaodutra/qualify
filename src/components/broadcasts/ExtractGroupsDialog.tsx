@@ -133,9 +133,9 @@ export function ExtractGroupsDialog({
         // Fallback
       }
 
-      // 2. Fallback: buscar via zapi-proxy /groups
+      // 2. Fallback: buscar via whatsapp-proxy /groups
       try {
-        const { data: proxyData, error: proxyError } = await supabase.functions.invoke("zapi-proxy", {
+        const { data: proxyData, error: proxyError } = await supabase.functions.invoke("whatsapp-proxy", {
           body: {
             instanceId: activeInstanceId,
             endpoint: "/groups",

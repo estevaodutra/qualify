@@ -1862,7 +1862,7 @@ Deno.serve(async (req) => {
           const responseTimeMs = Date.now() - sendStartTime;
           const responseData = result.details || result;
 
-          // Parse Z-API response
+          // Parse WAHA response
           const zaapId = result?.zaapId || null;
           const externalMessageId = result?.messageId || null;
 
@@ -1879,8 +1879,8 @@ Deno.serve(async (req) => {
                 external_message_id: externalMessageId,
                 payload: {
                   ...payload,
-                  zapiUrl: result.requestUrl,
-                  zapiBody: result.requestBody,
+                  providerUrl: result.requestUrl,
+                  providerBody: result.requestBody,
                   curl: result.curl,
                 } as any,
               })
@@ -3203,7 +3203,7 @@ Deno.serve(async (req) => {
               }
             }
 
-            // 2. Chamar endpoint da API de WhatsApp / Z-API para criar o grupo
+            // 2. Chamar endpoint do WAHA para criar o grupo
             const createPayload = {
               groupName: finalGroupName,
               phones: resolvedPhones,
@@ -3213,7 +3213,7 @@ Deno.serve(async (req) => {
               description: finalDescription || "",
             };
 
-            const zapiResult = await sendWhatsAppMessage({
+            const sendResult = await sendWhatsAppMessage({
               action: "group.create",
               node: {
                 id: node.id,
@@ -3237,18 +3237,18 @@ Deno.serve(async (req) => {
               config: createPayload,
             });
 
-            console.log("[ExecuteMessage] Resposta group.create:", JSON.stringify(zapiResult));
+            console.log("[ExecuteMessage] Resposta group.create:", JSON.stringify(sendResult));
 
-            if (!zapiResult.ok) {
-              const errMsg = zapiResult.details?.error 
-                || zapiResult.details?.message 
-                || (typeof zapiResult.details === "string" ? zapiResult.details : null)
+            if (!sendResult.ok) {
+              const errMsg = sendResult.details?.error 
+                || sendResult.details?.message 
+                || (typeof sendResult.details === "string" ? sendResult.details : null)
                 || "Falha ao criar o grupo na API de WhatsApp";
               throw new Error(errMsg);
             }
 
             // Extrair o JID / ID do grupo retornado pela API
-            let groupResp = zapiResult.details || (zapiResult as any).response || {};
+            let groupResp = sendResult.details || (sendResult as any).response || {};
             if (Array.isArray(groupResp)) {
               groupResp = groupResp[0] || {};
             }
@@ -3416,7 +3416,7 @@ Deno.serve(async (req) => {
                 inviteLink: inviteLink,
               };
               (triggerContext as any).group = (triggerContext as any).createdGroup;
-              (triggerContext as any).n8nResponse = zapiResult.details || (zapiResult as any).response || groupResp || {};
+              (triggerContext as any).n8nResponse = sendResult.details || (sendResult as any).response || groupResp || {};
             }
 
             // Atualiza a instância ativa para este nó e seguintes
@@ -4439,7 +4439,7 @@ Deno.serve(async (req) => {
                     error_message: result.ok ? null : `HTTP ${result.status}`,
                     response_time_ms: Date.now() - sendStartTime, 
                     provider_response: responseData,
-                    payload: { ...payload, zapiUrl: result.requestUrl, zapiBody: result.requestBody, curl: result.curl } as any,
+                    payload: { ...payload, providerUrl: result.requestUrl, providerBody: result.requestBody, curl: result.curl } as any,
                   }).eq("id", logEntry.id);
                 }
                 
@@ -4594,8 +4594,8 @@ Deno.serve(async (req) => {
                   provider_response: responseData,
                   payload: {
                     ...payload,
-                    zapiUrl: result.requestUrl,
-                    zapiBody: result.requestBody,
+                    providerUrl: result.requestUrl,
+                    providerBody: result.requestBody,
                     curl: result.curl,
                   } as any,
                 }).eq("id", logEntry.id);
@@ -5268,8 +5268,8 @@ Deno.serve(async (req) => {
                         external_message_id: externalMessageId,
                         payload: {
                           ...payload,
-                          zapiUrl: result.requestUrl,
-                          zapiBody: result.requestBody,
+                          providerUrl: result.requestUrl,
+                          providerBody: result.requestBody,
                           curl: result.curl,
                         } as any,
                       })
@@ -6101,7 +6101,7 @@ Deno.serve(async (req) => {
             .select().single();
 
           try {
-            // Publish status via WAHA/Zapi dispatcher
+            // Publish status via WAHA dispatcher
             const result = await sendWhatsAppMessage(payload);
             
             if (logEntry) {
@@ -6443,7 +6443,7 @@ Deno.serve(async (req) => {
               const responseTimeMs = Date.now() - sendStartTime;
               const responseData = result.details || result;
 
-              // Parse Z-API response
+              // Parse WAHA response
               const zaapId = result?.zaapId || null;
               const externalMessageId = result?.messageId || null;
 
@@ -6460,8 +6460,8 @@ Deno.serve(async (req) => {
                     external_message_id: externalMessageId,
                     payload: {
                       ...payload,
-                      zapiUrl: result.requestUrl,
-                      zapiBody: result.requestBody,
+                      providerUrl: result.requestUrl,
+                      providerBody: result.requestBody,
                       curl: result.curl,
                     } as any,
                   })
