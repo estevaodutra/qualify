@@ -3,7 +3,7 @@ import {
   MessageSquare, Clock, GitBranch, Shuffle, Tag, Award, Send, Link2, Sliders, Sparkles,
   Image, Video, Music, FileText, Smile, BarChart3, MousePointerClick, List, MapPin, Contact, Calendar,
   Plus, Pencil, UserPlus, UserMinus, ShieldAlert, ShieldCheck, Settings, Radio, MessagesSquare, PhoneCall,
-  Workflow, Bell, FolderPlus, UsersRound, SendHorizontal, Instagram
+  Workflow, Bell, FolderPlus, UsersRound, SendHorizontal, Instagram, Megaphone
 } from "lucide-react";
 import type { NodeCategory, NodeTypeInfo } from "./shared-types";
 
@@ -72,6 +72,7 @@ export const NODE_DEFINITIONS: NodeBlockDefinition[] = [
     ],
   },
   { blockType: "trigger_workflow", label: "Ativar outro fluxo", icon: Workflow, color: "bg-emerald-600" },
+  { blockType: "bulk_dispatch", label: "Disparo em massa", icon: Megaphone, color: "bg-violet-600" },
   { blockType: "notification", label: "Notificação", icon: Bell, color: "bg-amber-600" },
   { blockType: "instagram_message", label: "Enviar mensagem", icon: Instagram, color: "bg-pink-600" },
   { blockType: "webhook_response", label: "Responder Webhook", icon: SendHorizontal, color: "bg-emerald-600" },
@@ -302,6 +303,19 @@ export function getDefaultConfigForBlock(blockType: string): Record<string, unkn
       targetWorkflowId: "",
       targetWorkflowName: "",
     };
+    case "bulk_dispatch": return {
+      audienceSource: "group_campaign", // "group_campaign" | "tags"
+      groupCampaignIds: [],
+      groupCampaignNames: [],
+      tags: [],
+      tagMatchMode: "ANY", // "ANY" | "ALL"
+      createMissingLeads: true,
+      targetWorkflowId: "",
+      targetWorkflowName: "",
+      instanceId: null,
+      minDelaySeconds: 180,
+      maxDelaySeconds: 300,
+    };
     case "notification": return {
       recipientType: "all", // "all" | "department" | "user" | "lead_owner"
       departmentId: null,
@@ -322,7 +336,7 @@ export function getDefaultConfigForBlock(blockType: string): Record<string, unkn
 // stays at 8 rows regardless of how many content/action sub-types exist.
 export function toNodeCategories(isGroup?: boolean): NodeCategory[] {
   const core: NodeTypeInfo[] = NODE_DEFINITIONS
-    .filter((b) => ["content", "delay", "condition", "randomizer", "action", "trigger_workflow", "notification", "webhook_response"].includes(b.blockType))
+    .filter((b) => ["content", "delay", "condition", "randomizer", "action", "trigger_workflow", "bulk_dispatch", "notification", "webhook_response"].includes(b.blockType))
     .map((b) => ({ type: b.blockType, label: b.label, icon: b.icon, color: b.color, status: b.status }));
 
   const channels: NodeTypeInfo[] = NODE_DEFINITIONS

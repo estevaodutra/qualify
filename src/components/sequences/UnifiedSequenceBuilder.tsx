@@ -2671,6 +2671,8 @@ export function UnifiedSequenceBuilder({
                                         ? (actionDef?.label || (node.config.label as string) || "Ações")
                                         : node.nodeType === "trigger_workflow"
                                         ? ((node.config.targetWorkflowName as string) || "Ativar outro fluxo")
+                                        : node.nodeType === "bulk_dispatch"
+                                        ? "Disparo em massa"
                                         : node.nodeType === "notification"
                                         ? ((node.config.title as string) || "Notificação")
                                         : (isRandomizer ? nodeInfo.label : ((node.config.label as string) || nodeInfo.label))}
@@ -2682,6 +2684,8 @@ export function UnifiedSequenceBuilder({
                                         ? (actionDef?.category.toUpperCase() || "AÇÃO CRM")
                                         : node.nodeType === "trigger_workflow"
                                         ? "AUTOMAÇÃO"
+                                        : node.nodeType === "bulk_dispatch"
+                                        ? "DISPAROS"
                                         : node.nodeType === "notification"
                                         ? "NOTIFICAÇÃO"
                                         : nodeInfo.label}
@@ -2722,6 +2726,20 @@ export function UnifiedSequenceBuilder({
                               ) : (
                                 "Clique para selecionar o workflow..."
                               )
+                            ) : node.nodeType === "bulk_dispatch" ? (
+                              (() => {
+                                const source = (node.config.audienceSource as string) || "group_campaign";
+                                const names = source === "tags"
+                                  ? ((node.config.tags as string[]) || [])
+                                  : ((node.config.groupCampaignNames as string[]) || []);
+                                const wfName = node.config.targetWorkflowName as string;
+                                if (names.length === 0 || !wfName) return "Clique para escolher o público e o fluxo...";
+                                return (
+                                  <span className="text-slate-700 font-medium">
+                                    {source === "tags" ? "Tags" : "Grupos"}: <strong>{names.join(", ")}</strong> → {wfName}
+                                  </span>
+                                );
+                              })()
                             ) : node.nodeType === "notification" ? (
                               <span className="text-slate-600 line-clamp-2">
                                 {(node.config.message as string) || "Clique para configurar a notificação..."}
