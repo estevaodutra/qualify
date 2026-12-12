@@ -1,6 +1,7 @@
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.49.4";
 import { callWhatsAppProvider } from "../_shared/n8n-router.ts";
 import { triggerSystemWebhook } from "../_shared/system-webhook.ts";
+import { unlinkInstanceSession } from "../_shared/instance-session.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -98,17 +99,32 @@ Deno.serve(async (req) => {
     
     if (method === "disconnect") {
       console.log(`[connect-instance] Disconnecting session ${resolvedId}`);
-      
-      const { error: dbError } = await adminClient
-        .from("instances")
-        .update({
-          status: "disconnected"
-        })
-        .eq("id", instanceId);
 
-      if (dbError) {
-        console.error("[connect-instance] Failed to unlink instance in database:", dbError);
-      } else {
+      // 1. Avisa o WAHA primeiro, enquanto o id da sessão ainda está gravado (o roteador lê o id do banco).
+      let disconnectWarning: string | null = null;
+      try {
+        const disconnectResponse = await callWhatsAppProvider(
+          resolvedId,
+          resolvedToken,
+          "/disconnect",
+          "POST",
+          null,
+          {},
+          instanceId
+        );
+        if (!disconnectResponse.ok) {
+          disconnectWarning = "Provider session already stopped or disconnected";
+          console.warn(`[connect-instance] WAHA disconnect returned HTTP ${disconnectResponse.status}`);
+        }
+      } catch (providerErr: any) {
+        console.error("WAHA disconnect request failed:", providerErr);
+        disconnectWarning = "WAHA disconnect failed, but unlinked in database";
+      }
+
+      // 2. Desvincula: o WAHA apaga a sessão ao desconectar, então a próxima conexão cria uma nova
+      // (ver _shared/instance-session.ts).
+      const { error: dbError } = await unlinkInstanceSession(adminClient, instanceId);
+      if (!dbError) {
         await triggerSystemWebhook(adminClient, "instance.disconnected", {
           id: instanceId,
           name: instance.name,
@@ -118,23 +134,10 @@ Deno.serve(async (req) => {
         });
       }
 
-      try {
-        providerResponse = await callWhatsAppProvider(
-          resolvedId,
-          resolvedToken,
-          "/disconnect",
-          "POST",
-          null,
-          {},
-          instanceId
-        );
-      } catch (providerErr: any) {
-        console.error("WAHA disconnect request failed:", providerErr);
-        return new Response(
-          JSON.stringify({ success: true, warning: "WAHA disconnect failed, but unlinked in database" }),
-          { status: 200, headers: { ...corsHeaders, "Content-Type": "application/json" } }
-        );
-      }
+      return new Response(
+        JSON.stringify({ success: !dbError, unlinked: !dbError, ...(disconnectWarning ? { warning: disconnectWarning } : {}) }),
+        { status: dbError ? 500 : 200, headers: { ...corsHeaders, "Content-Type": "application/json" } }
+      );
     } else if (method === "phone") {
       const cleanPhone = phone?.replace(/\D/g, "");
       console.log(`[connect-instance] Generating pairing code for ${cleanPhone}`);
@@ -170,12 +173,6 @@ Deno.serve(async (req) => {
 
     if (!providerResponse.ok) {
       console.error(`[connect-instance] WAHA Error (HTTP ${providerResponse.status}):`, data || responseText);
-      if (method === "disconnect") {
-        return new Response(
-          JSON.stringify({ success: true, warning: "Provider session already stopped or disconnected" }),
-          { status: 200, headers: { ...corsHeaders, "Content-Type": "application/json" } }
-        );
-      }
       return new Response(
         JSON.stringify({ error: "WAHA request failed", details: data || responseText }),
         { status: providerResponse.status, headers: { ...corsHeaders, "Content-Type": "application/json" } }

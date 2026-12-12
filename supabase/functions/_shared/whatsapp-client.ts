@@ -610,7 +610,8 @@ export async function getInstanceStatus(instance: any, triggerN8n: boolean = tru
     returnedId: returnedId,
     returnedToken: token,
     phone: phone,
-    lid: lid
+    lid: lid,
+    state: statusStr || null,
   };
 }
 
