@@ -48,6 +48,27 @@ async function fetchAllPages<T>(build: (from: number, to: number) => any): Promi
   return rows;
 }
 
+// Pastas da página Groups -> grupos (group_campaigns.id) no momento da execução,
+// somados aos grupos escolhidos avulsos.
+async function expandGroupSelection(
+  supabase: any,
+  companyId: string,
+  folderIds: string[],
+  groupIds: string[],
+): Promise<string[]> {
+  const ids = new Set(groupIds);
+  if (folderIds.length > 0) {
+    const { data, error } = await supabase
+      .from("group_folder_assignments")
+      .select("group_id")
+      .eq("company_id", companyId)
+      .in("folder_id", folderIds);
+    if (error) throw new Error(`Erro ao ler as pastas de grupos: ${error.message}`);
+    for (const row of data || []) if (row.group_id) ids.add(row.group_id);
+  }
+  return [...ids];
+}
+
 async function resolveLeadsFromGroupCampaigns(
   supabase: any,
   companyId: string,
@@ -56,6 +77,9 @@ async function resolveLeadsFromGroupCampaigns(
   createMissingLeads: boolean,
   sourceLabel: string,
 ) {
+  if (groupCampaignIds.length === 0) {
+    return { leadIds: [] as string[], details: { groupCount: 0 } as Record<string, unknown> };
+  }
   const members = await fetchAllPages<{ phone: string; name: string | null }>((from, to) =>
     supabase
       .from("group_members")
@@ -123,6 +147,7 @@ async function resolveLeadsFromGroupCampaigns(
   return {
     leadIds: [...leadIds],
     details: {
+      groupCount: groupCampaignIds.length,
       members: members.length,
       uniqueValidPhones: memberByPhone.size,
       invalidPhones,
@@ -145,6 +170,7 @@ async function resolveLeadsFromTags(supabase: any, companyId: string, tags: stri
 export async function runBulkDispatch(supabase: any, p: BulkDispatchParams): Promise<BulkDispatchResult> {
   const cfg = p.config || {};
   const audienceSource = (cfg.audienceSource as string) || "group_campaign";
+  const groupFolderIds = ((cfg.groupFolderIds as string[]) || []).filter(Boolean);
   const groupCampaignIds = ((cfg.groupCampaignIds as string[]) || []).filter(Boolean);
   const tags = ((cfg.tags as string[]) || []).filter(Boolean);
   const tagMatchMode = (cfg.tagMatchMode as string) === "ALL" ? "ALL" : "ANY";
@@ -158,8 +184,8 @@ export async function runBulkDispatch(supabase: any, p: BulkDispatchParams): Pro
   if (!targetWorkflowId) {
     return { status: "skipped", message: "Nenhum fluxo de mensagem configurado no bloco." };
   }
-  if (audienceSource === "group_campaign" && groupCampaignIds.length === 0) {
-    return { status: "skipped", message: "Nenhuma campanha de grupo selecionada." };
+  if (audienceSource === "group_campaign" && groupCampaignIds.length === 0 && groupFolderIds.length === 0) {
+    return { status: "skipped", message: "Nenhuma pasta ou grupo selecionado." };
   }
   if (audienceSource === "tags" && tags.length === 0) {
     return { status: "skipped", message: "Nenhuma tag selecionada." };
@@ -198,7 +224,18 @@ export async function runBulkDispatch(supabase: any, p: BulkDispatchParams): Pro
 
   const resolved = audienceSource === "tags"
     ? await resolveLeadsFromTags(supabase, p.companyId, tags, tagMatchMode)
-    : await resolveLeadsFromGroupCampaigns(supabase, p.companyId, p.userId, groupCampaignIds, createMissingLeads, sourceLabel);
+    : await resolveLeadsFromGroupCampaigns(
+        supabase,
+        p.companyId,
+        p.userId,
+        await expandGroupSelection(supabase, p.companyId, groupFolderIds, groupCampaignIds),
+        createMissingLeads,
+        sourceLabel,
+      );
+
+  if (audienceSource === "group_campaign" && resolved.leadIds.length === 0 && (resolved.details as any)?.groupCount === 0) {
+    return { status: "skipped", message: "As pastas selecionadas não têm grupos.", details: resolved.details };
+  }
 
   if (resolved.leadIds.length === 0) {
     return { status: "skipped", message: "Nenhum lead encontrado para o público configurado.", details: resolved.details };
@@ -233,6 +270,7 @@ export async function runBulkDispatch(supabase: any, p: BulkDispatchParams): Pro
         sourceNodeId: p.sourceNodeId,
         sourceExecutionId: p.sourceExecutionId,
         audienceSource,
+        groupFolderIds,
         groupCampaignIds,
         tags,
         tagMatchMode,
