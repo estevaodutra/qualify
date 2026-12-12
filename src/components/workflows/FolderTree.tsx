@@ -87,7 +87,7 @@ function FolderTreeItem({
   const count = countByFolder[node.id] || 0;
   const isSelected = selectedFolderId === node.id;
   const hasChildren = node.children && node.children.length > 0;
-  const isExpanded = expandedMap[node.id] ?? true;
+  const isExpanded = expandedMap[node.id] ?? false;
 
   // Keep internal name in sync when prop changes
   useEffect(() => {
@@ -305,7 +305,7 @@ export function FolderTree({
   const toggleExpand = (folderId: string) => {
     setExpandedMap((prev) => ({
       ...prev,
-      [folderId]: !(prev[folderId] ?? true),
+      [folderId]: !(prev[folderId] ?? false),
     }));
   };
 
