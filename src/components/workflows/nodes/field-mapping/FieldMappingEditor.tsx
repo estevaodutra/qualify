@@ -115,8 +115,8 @@ export function FieldMappingEditor({ mapping, onChange, referencePayload }: Fiel
   };
 
   return (
-    <div className="flex flex-col h-full bg-slate-50/30">
-      <div className="flex-1 overflow-y-auto p-6 space-y-7">
+    <div className="flex flex-col h-full min-h-0 bg-slate-50/30">
+      <div className="flex-1 min-h-0 overflow-y-auto p-6 space-y-7">
         
         {/* Destino */}
         <section className="space-y-2.5">

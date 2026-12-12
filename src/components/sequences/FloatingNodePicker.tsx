@@ -8,6 +8,7 @@ import { NodeCategory } from "./shared-types";
 
 const PICKER_WIDTH = 280;
 const PICKER_MAX_HEIGHT = 360;
+const VIEWPORT_MARGIN = 8;
 
 interface FloatingNodePickerProps {
   nodeCategories: NodeCategory[];
@@ -52,16 +53,23 @@ export function FloatingNodePicker({ nodeCategories, anchorScreenPos, onPick, on
       .filter(cat => cat.nodes.length > 0);
   }, [nodeCategories, search]);
 
-  const style: React.CSSProperties = { position: "fixed", width: PICKER_WIDTH, maxHeight: PICKER_MAX_HEIGHT, zIndex: 100 };
+  // Open below the drop point when it fits, otherwise on whichever side has
+  // more room, and cap the height to that room so the list always scrolls
+  // inside the viewport instead of being cut off.
+  const style: React.CSSProperties = { position: "fixed", width: PICKER_WIDTH, zIndex: 100 };
   if (anchorScreenPos.x + PICKER_WIDTH > window.innerWidth) {
-    style.right = Math.max(8, window.innerWidth - anchorScreenPos.x);
+    style.right = Math.max(VIEWPORT_MARGIN, window.innerWidth - anchorScreenPos.x);
   } else {
     style.left = anchorScreenPos.x;
   }
-  if (anchorScreenPos.y + PICKER_MAX_HEIGHT > window.innerHeight) {
-    style.bottom = Math.max(8, window.innerHeight - anchorScreenPos.y);
-  } else {
+  const spaceBelow = window.innerHeight - anchorScreenPos.y - VIEWPORT_MARGIN;
+  const spaceAbove = anchorScreenPos.y - VIEWPORT_MARGIN;
+  if (spaceBelow >= PICKER_MAX_HEIGHT || spaceBelow >= spaceAbove) {
     style.top = anchorScreenPos.y;
+    style.maxHeight = Math.min(PICKER_MAX_HEIGHT, spaceBelow);
+  } else {
+    style.bottom = window.innerHeight - anchorScreenPos.y;
+    style.maxHeight = Math.min(PICKER_MAX_HEIGHT, spaceAbove);
   }
 
   return createPortal(
