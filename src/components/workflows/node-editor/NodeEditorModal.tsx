@@ -609,7 +609,7 @@ export function NodeEditorModal({
           />
 
           {node.nodeType === "trigger" ? (
-            <div className="flex-1 flex justify-center overflow-y-auto px-6 py-6 bg-slate-50/30">
+            <div className="flex-1 min-h-0 flex justify-center items-start overflow-y-auto px-6 py-6 bg-slate-50/30">
               <div className="w-full max-w-3xl bg-white border border-slate-200 rounded-2xl p-6 shadow-sm flex flex-col">
                 <div className="pb-4 mb-4 border-b shrink-0 flex items-center justify-between">
                   <h2 className="text-base font-bold text-slate-800 flex items-center gap-2">
@@ -740,7 +740,7 @@ export function NodeEditorModal({
               </div>
             </div>
           ) : node.nodeType === "field_op" ? (
-            <div className="flex-1 flex flex-col overflow-hidden bg-white">
+            <div className="flex-1 min-h-0 flex flex-col overflow-hidden bg-white">
               {(() => {
                 const triggerNode = nodes?.find(n => n.nodeType === "trigger");
                 const webhookTrigger = (triggerNode?.config?.triggers as any[])?.find(t => t.type === "webhook") || (triggerNode?.config?.triggers as any[])?.[0];

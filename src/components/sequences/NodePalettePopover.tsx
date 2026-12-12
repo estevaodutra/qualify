@@ -47,7 +47,13 @@ export function NodePalettePopover({ nodeCategories, onAddNode }: NodePalettePop
         align="start"
         side="bottom"
         sideOffset={8}
-        className="w-[320px] max-h-[calc(100dvh-120px)] p-0 flex flex-col rounded-2xl shadow-[0_16px_48px_rgba(15,23,42,0.16),0_2px_8px_rgba(15,23,42,0.08)] overflow-hidden"
+        // Cap to the space Radix measures between the trigger and the
+        // viewport edge (minus collisionPadding), so the list never runs past
+        // the bottom of the screen and scrolls internally instead. A fixed
+        // `100dvh - Npx` cap ignored where the trigger sits and got cut off on
+        // shorter viewports (e.g. 1366x768 or Windows display scaling).
+        collisionPadding={12}
+        className="w-[320px] max-h-[var(--radix-popover-content-available-height,calc(100dvh-220px))] p-0 flex flex-col rounded-2xl shadow-[0_16px_48px_rgba(15,23,42,0.16),0_2px_8px_rgba(15,23,42,0.08)] overflow-hidden"
       >
         <div className="p-3 border-b border-slate-100 shrink-0">
           <div className="relative">
