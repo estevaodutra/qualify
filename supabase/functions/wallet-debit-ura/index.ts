@@ -1,3 +1,4 @@
+import { rejectUnauthorizedWebhook } from "../_shared/inbound-auth.ts";
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 
 const corsHeaders = {
@@ -9,6 +10,8 @@ const URA_PER_30_SECONDS = 0.15;
 
 Deno.serve(async (req) => {
   if (req.method === 'OPTIONS') return new Response(null, { headers: corsHeaders });
+  const unauthorized = rejectUnauthorizedWebhook(req, corsHeaders, 'URA_WEBHOOK_SECRET', 'x-webhook-secret');
+  if (unauthorized) return unauthorized;
   if (req.method !== 'POST') {
     return new Response(JSON.stringify({ error: 'method_not_allowed' }), {
       status: 405, headers: { ...corsHeaders, 'Content-Type': 'application/json' },

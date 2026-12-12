@@ -328,7 +328,11 @@ export async function fetchZApi(
       if (internalDbId) {
         query = query.eq("id", internalDbId);
       } else if (instanceId) {
-        query = query.or(`id.eq.${instanceId},external_instance_id.eq.${instanceId}`);
+        // Só monta o filtro or() com IDs de formato seguro; qualquer outro texto busca apenas por external_instance_id.
+        const safeId = String(instanceId);
+        query = /^[A-Za-z0-9_-]+$/.test(safeId)
+          ? query.or(`id.eq.${safeId},external_instance_id.eq.${safeId}`)
+          : query.eq("external_instance_id", safeId);
       }
       const { data: instances } = await query.limit(1);
       
@@ -396,7 +400,10 @@ export async function fetchZApi(
   const targetUrl = webhookUrl || routed.url;
   
   // Extract API key if available
-  const apiKey = headers["Client-Token"] || headers["Authorization"] || Deno.env.get("CLIENT_TOKEN") || "";
+  // Chaves globais (CLIENT_TOKEN/AUTHORIZATION) só vão para o n8n central, nunca para a URL que o usuário cadastrou.
+  const apiKey = webhookUrl
+    ? ""
+    : (headers["Client-Token"] || headers["Authorization"] || Deno.env.get("CLIENT_TOKEN") || "");
 
   const mentionAllBool = Boolean(content?.mention_all ?? false);
   let mentionsArr: string[] = [];
