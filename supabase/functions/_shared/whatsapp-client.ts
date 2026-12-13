@@ -393,10 +393,23 @@ export async function sendWhatsAppMessage(payload: StandardizedPayload | any): P
       }
   }
 
-  // URL e curl só servem para log: o token da instância e os cabeçalhos de credencial ficam de fora.
-  const url = `provider://instances/${externalId}${endpoint}`;
+  // URL e curl só servem para log. Começam com o endpoint lógico e são trocados pela requisição
+  // real enviada ao destino (n8n) assim que ela é montada. Token da instância e chave de API são mascarados.
+  let url = `provider://instances/${externalId}${endpoint}`;
   const headers = getProviderHeaders();
-  const curl = `POST ${url} -d '${JSON.stringify(body)}'`;
+  let requestBody: any = body;
+  let curl = `POST ${url} -d '${JSON.stringify(body)}'`;
+  const captureRequest = (req: { url: string; method: string; body: unknown }) => {
+    const masked: any = req.body && typeof req.body === "object" ? { ...(req.body as Record<string, unknown>) } : req.body;
+    if (masked && typeof masked === "object") {
+      if (masked.instance_token) masked.instance_token = "***";
+      if (masked.api_key) masked.api_key = "***";
+    }
+    url = req.url;
+    requestBody = masked;
+    const json = JSON.stringify(masked, null, 2).replace(/'/g, "'\\''");
+    curl = `curl -X ${req.method} '${req.url}' \\\n  -H 'Content-Type: application/json' \\\n  -d '${json}'`;
+  };
 
   try {
     const response = await callWhatsAppProvider(
@@ -406,7 +419,9 @@ export async function sendWhatsAppMessage(payload: StandardizedPayload | any): P
       "POST",
       body,
       headers,
-      instance.id
+      instance.id,
+      true,
+      captureRequest
     );
 
     const text = await response.text();
@@ -450,7 +465,7 @@ export async function sendWhatsAppMessage(payload: StandardizedPayload | any): P
               messageId: rMsgId || rWahaId,
               details: norm,
               requestUrl: url,
-              requestBody: body,
+              requestBody,
               curl,
             };
           }
@@ -465,7 +480,7 @@ export async function sendWhatsAppMessage(payload: StandardizedPayload | any): P
         status: response.status,
         details: responseData,
         requestUrl: url,
-        requestBody: body,
+        requestBody,
         curl,
       };
     }
@@ -493,7 +508,7 @@ export async function sendWhatsAppMessage(payload: StandardizedPayload | any): P
       messageId: messageId || wahaMessageId,
       details: normalizedData,
       requestUrl: url,
-      requestBody: body,
+      requestBody,
       curl,
     };
   } catch (error: any) {
@@ -503,7 +518,7 @@ export async function sendWhatsAppMessage(payload: StandardizedPayload | any): P
       status: 500,
       details: error.message || error,
       requestUrl: url,
-      requestBody: body,
+      requestBody,
       curl,
     };
   }

@@ -5140,6 +5140,8 @@ Deno.serve(async (req) => {
           let subFailed = false;
           let subFailedError: string | null = null;
           let hasSentPollInSubMessages = false;
+          // Requisições enviadas ao destino (n8n/WAHA) por este bloco, exibidas na aba "Saída" das execuções.
+          const sentRequests: Array<Record<string, unknown>> = [];
           let hasSentUserInputInSubMessages = false;
           let userInputSubMsgConfig: any = null;
           
@@ -5305,7 +5307,17 @@ Deno.serve(async (req) => {
                   const result = await sendWhatsAppMessage(payload);
                   const responseTimeMs = Date.now() - sendStartTime;
                   const responseData = result.details || result;
-                  
+
+                  sentRequests.push({
+                    type: subNodeType,
+                    destination: dest.group_jid || destPhone,
+                    status: result.ok ? "sent" : "failed",
+                    httpStatus: result.status,
+                    url: result.requestUrl,
+                    curl: result.curl,
+                    response: responseData,
+                  });
+
                   const zaapId = result?.zaapId || null;
                   const externalMessageId = result?.messageId || null;
                   
@@ -5504,7 +5516,7 @@ Deno.serve(async (req) => {
             status: !subFailed ? "success" : "error",
             startedAt: nodeStartedAt,
             input: node.config,
-            output: { status: !subFailed ? "completed" : "failed", subMessagesCount: subMessages.length },
+            output: { status: !subFailed ? "completed" : "failed", subMessagesCount: subMessages.length, requests: sentRequests },
             error: subFailed ? subFailedError : null,
           });
           
@@ -6366,7 +6378,7 @@ Deno.serve(async (req) => {
 
         // Send this node to all destinations in parallel
         const nextActiveDestinations: DestinationData[] = [];
-        const nodeSendResults: Array<{ destination: string; status: string }> = [];
+        const nodeSendResults: Array<{ destination: string; status: string; httpStatus?: number; url?: string; curl?: string; response?: unknown; error?: string }> = [];
         let pauseForPoll = false;
         let pauseForUserInput = false;
         let userInputNextNodeId: string | null = null;
@@ -6649,7 +6661,7 @@ Deno.serve(async (req) => {
                   await waitForMessageDelivery(supabase, result.messageId, result.zaapId, 2500);
                 }
 
-                return { ok: true, dest, status: "sent" };
+                return { ok: true, dest, status: "sent", httpStatus: result.status, url: result.requestUrl, curl: result.curl, response: responseData };
               } else {
                 console.log(`[ExecuteMessage] ❌ Node ${node.node_type} failed for ${dest.group_name}: HTTP ${result.status}`);
                 webhookResponses.push({ nodeType: node.node_type, nodeOrder: node.node_order, destination: dest.group_jid, status: "failed", data: responseData });
@@ -6682,7 +6694,7 @@ Deno.serve(async (req) => {
                     errorMessage: String(nodeFailedError),
                   });
                 }
-                return { ok: false, dest, status: "failed", error: String(nodeFailedError) };
+                return { ok: false, dest, status: "failed", error: String(nodeFailedError), httpStatus: result.status, url: result.requestUrl, curl: result.curl, response: responseData };
               }
             } catch (err: any) {
               const errMessage = err instanceof Error ? err.message : "Unknown error";
@@ -6733,7 +6745,8 @@ Deno.serve(async (req) => {
 
         for (const r of destResults) {
           if (r.status === "fulfilled") {
-            nodeSendResults.push({ destination: r.value.dest.group_jid, status: r.value.status });
+            const rv: any = r.value;
+            nodeSendResults.push({ destination: rv.dest.group_jid, status: rv.status, httpStatus: rv.httpStatus, url: rv.url, curl: rv.curl, response: rv.response, error: rv.error });
             if (r.value.ok) {
               nextActiveDestinations.push(r.value.dest);
             } else {
