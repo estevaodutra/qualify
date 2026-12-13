@@ -44,9 +44,67 @@ function JsonBlock({ value }: { value: unknown }) {
   );
 }
 
+interface SentRequest {
+  destination?: string;
+  status?: string;
+  httpStatus?: number;
+  curl?: string;
+}
+
+// Requisições enviadas ao destino (n8n/WAHA), gravadas pelo execute-message na saída do bloco.
+function extractSentRequests(output: unknown): SentRequest[] {
+  if (!output || typeof output !== "object") return [];
+  const o = output as { requests?: unknown; results?: unknown };
+  const list = Array.isArray(o.requests) ? o.requests : Array.isArray(o.results) ? o.results : [];
+  return (list as SentRequest[]).filter((r) => r && typeof r.curl === "string" && r.curl.length > 0);
+}
+
+function CurlBlock({ request }: { request: SentRequest }) {
+  const { toast } = useToast();
+  const ok = request.status === "sent" || request.status === "success";
+
+  const handleCopy = () => {
+    navigator.clipboard.writeText(request.curl || "");
+    toast({ title: "cURL copiado" });
+  };
+
+  return (
+    <div className="space-y-1">
+      <div className="flex items-center justify-between gap-2 text-[10px]">
+        <span className="font-mono text-slate-500 truncate" title={request.destination}>
+          {request.destination || "destino"}
+        </span>
+        <span
+          className={cn(
+            "shrink-0 rounded px-1.5 py-0.5 font-bold",
+            ok ? "bg-emerald-100 text-emerald-700" : "bg-red-100 text-red-700"
+          )}
+        >
+          {request.httpStatus ? `HTTP ${request.httpStatus}` : request.status}
+        </span>
+      </div>
+      <div className="relative">
+        <Button
+          variant="ghost"
+          size="icon"
+          className="absolute top-1 right-1 h-6 w-6 rounded hover:bg-slate-200/60"
+          title="Copiar cURL"
+          onClick={handleCopy}
+        >
+          <Copy className="h-3 w-3" />
+        </Button>
+        <pre className="text-[10px] bg-slate-900 text-slate-100 rounded-lg p-3 pr-8 overflow-auto max-h-[320px] font-mono whitespace-pre-wrap break-all">
+          {request.curl}
+        </pre>
+      </div>
+    </div>
+  );
+}
+
 export function NodeInspector({ nodeExecution, onClose }: NodeInspectorProps) {
   const output = nodeExecution.output as { branch?: string; result?: boolean; condition?: string } | null;
   const input = nodeExecution.input as any;
+  const sentRequests = extractSentRequests(nodeExecution.output);
 
   const isCondition = nodeExecution.nodeType === "condition" || nodeExecution.nodeType === "condicao";
   const isTrigger = nodeExecution.nodeType === "trigger" || nodeExecution.nodeType === "start" || nodeExecution.nodeType === "inicio";
@@ -159,7 +217,17 @@ export function NodeInspector({ nodeExecution, onClose }: NodeInspectorProps) {
           <TabsContent value="input" className="p-3 mt-0">
             <JsonBlock value={nodeExecution.input} />
           </TabsContent>
-          <TabsContent value="output" className="p-3 mt-0">
+          <TabsContent value="output" className="p-3 mt-0 space-y-3">
+            {sentRequests.length > 0 && (
+              <div className="space-y-2">
+                <p className="text-[10px] font-bold uppercase tracking-wide text-slate-500">
+                  cURL enviado ao destino
+                </p>
+                {sentRequests.map((req, i) => (
+                  <CurlBlock key={i} request={req} />
+                ))}
+              </div>
+            )}
             <JsonBlock value={nodeExecution.output} />
           </TabsContent>
           <TabsContent value="error" className="p-3 mt-0">

@@ -251,7 +251,9 @@ export async function callWhatsAppProvider(
   body: any,
   headers: Record<string, string> = {},
   internalDbId?: string,
-  triggerN8n: boolean = true
+  triggerN8n: boolean = true,
+  // Recebe a URL e o corpo exatos enviados ao destino (n8n), para log/cURL na tela de execuções.
+  onRequest?: (request: { url: string; method: string; body: unknown }) => void
 ): Promise<Response> {
   // Normalize body/payload
   let content = body ? { ...body } : {};
@@ -383,6 +385,12 @@ export async function callWhatsAppProvider(
 
 
   console.log(`[n8n-router] Routing: ${endpoint} (${method}) -> ${targetUrl} [Action: ${routed.action}]`);
+
+  try {
+    onRequest?.({ url: targetUrl, method: "POST", body: n8nPayload });
+  } catch (cbErr) {
+    console.warn("[n8n-router] onRequest callback failed (non-fatal):", cbErr);
+  }
 
   const controller = new AbortController();
   const isMedia = endpoint.includes("/send-video") || endpoint.includes("/send-audio") || endpoint.includes("/send-document") || endpoint.includes("/send-media");
