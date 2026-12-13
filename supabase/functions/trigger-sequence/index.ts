@@ -254,6 +254,31 @@ Deno.serve(async (req) => {
         const rawTargetPhone = (payload.phone as string) || (payload.senderPhone as string) || (payload.from_phone as string) || (payload.triggerContext as any)?.respondentPhone;
         const cleanTargetPhone = rawTargetPhone ? String(rawTargetPhone).replace(/\D/g, "") : null;
 
+        // Grupo de destino informado na requisição: a deduplicação passa a valer por grupo,
+        // para que disparos simultâneos para grupos diferentes não se bloqueiem.
+        const GROUP_KEYS = ["group_jid", "groupJid", "group_id", "groupId", "chat_id", "link_do_grupo"];
+        const looksLikeGroup = (v: unknown): string | null => {
+          if (typeof v !== "string" && typeof v !== "number") return null;
+          const s = String(v).trim();
+          const digits = s.replace(/\D/g, "");
+          if (!digits) return null;
+          if (s.includes("@g.us") || s.includes("-group") || (/^\d+$/.test(s) && digits.length >= 15)) return digits;
+          return null;
+        };
+        const findGroupDigits = (obj: unknown, depth = 0): string | null => {
+          if (!obj || typeof obj !== "object" || depth > 6) return null;
+          for (const k of GROUP_KEYS) {
+            const found = looksLikeGroup((obj as Record<string, unknown>)[k]);
+            if (found) return found;
+          }
+          for (const v of Object.values(obj as Record<string, unknown>)) {
+            const found = findGroupDigits(v, depth + 1);
+            if (found) return found;
+          }
+          return null;
+        };
+        const cleanTargetGroup = findGroupDigits(payload);
+
         // 1. Verificar deduplicação em workflow_executions
         let wfDedupeQuery = supabase
           .from("workflow_executions")
@@ -263,6 +288,9 @@ Deno.serve(async (req) => {
 
         if (cleanTargetPhone) {
           wfDedupeQuery = wfDedupeQuery.or(`trigger_payload->>respondentPhone.ilike.%${cleanTargetPhone}%,trigger_payload->>phone.ilike.%${cleanTargetPhone}%,trigger_payload->>senderPhone.ilike.%${cleanTargetPhone}%`);
+        }
+        if (cleanTargetGroup) {
+          wfDedupeQuery = wfDedupeQuery.ilike("trigger_payload->>groupJid", `%${cleanTargetGroup}%`);
         }
 
         const { data: recentWfExec } = await wfDedupeQuery.limit(1).maybeSingle();
@@ -284,6 +312,9 @@ Deno.serve(async (req) => {
         if (cleanTargetPhone) {
           dedupeQuery = dedupeQuery.or(`trigger_context->>respondentPhone.ilike.%${cleanTargetPhone}%,trigger_context->>senderPhone.ilike.%${cleanTargetPhone}%`);
         }
+        if (cleanTargetGroup) {
+          dedupeQuery = dedupeQuery.ilike("trigger_context->>groupJid", `%${cleanTargetGroup}%`);
+        }
 
         const { data: recentExec } = await dedupeQuery.limit(1).maybeSingle();
 
@@ -301,7 +332,10 @@ Deno.serve(async (req) => {
           campaign_id: typedCampaign.id || typedSequence.id,
           user_id: typedSequence.user_id,
           status: "processing",
-          trigger_context: cleanTargetPhone ? { respondentPhone: cleanTargetPhone } : {},
+          trigger_context: {
+            ...(cleanTargetPhone ? { respondentPhone: cleanTargetPhone } : {}),
+            ...(cleanTargetGroup ? { groupJid: `${cleanTargetGroup}@g.us` } : {}),
+          },
           destinations: [],
           nodes_data: [],
           nodes_processed: 0,
