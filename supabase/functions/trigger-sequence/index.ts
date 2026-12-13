@@ -254,6 +254,31 @@ Deno.serve(async (req) => {
         const rawTargetPhone = (payload.phone as string) || (payload.senderPhone as string) || (payload.from_phone as string) || (payload.triggerContext as any)?.respondentPhone;
         const cleanTargetPhone = rawTargetPhone ? String(rawTargetPhone).replace(/\D/g, "") : null;
 
+        // Grupo de destino informado na requisição: a deduplicação passa a valer por grupo,
+        // para que disparos simultâneos para grupos diferentes não se bloqueiem.
+        const GROUP_KEYS = ["group_jid", "groupJid", "group_id", "groupId", "chat_id", "link_do_grupo"];
+        const looksLikeGroup = (v: unknown): string | null => {
+          if (typeof v !== "string" && typeof v !== "number") return null;
+          const s = String(v).trim();
+          const digits = s.replace(/\D/g, "");
+          if (!digits) return null;
+          if (s.includes("@g.us") || s.includes("-group") || (/^\d+$/.test(s) && digits.length >= 15)) return digits;
+          return null;
+        };
+        const findGroupDigits = (obj: unknown, depth = 0): string | null => {
+          if (!obj || typeof obj !== "object" || depth > 6) return null;
+          for (const k of GROUP_KEYS) {
+            const found = looksLikeGroup((obj as Record<string, unknown>)[k]);
+            if (found) return found;
+          }
+          for (const v of Object.values(obj as Record<string, unknown>)) {
+            const found = findGroupDigits(v, depth + 1);
+            if (found) return found;
+          }
+          return null;
+        };
+        const cleanTargetGroup = findGroupDigits(payload);
+
         // 1. Verificar deduplicação em workflow_executions
         let wfDedupeQuery = supabase
           .from("workflow_executions")
@@ -263,6 +288,9 @@ Deno.serve(async (req) => {
 
         if (cleanTargetPhone) {
           wfDedupeQuery = wfDedupeQuery.or(`trigger_payload->>respondentPhone.ilike.%${cleanTargetPhone}%,trigger_payload->>phone.ilike.%${cleanTargetPhone}%,trigger_payload->>senderPhone.ilike.%${cleanTargetPhone}%`);
+        }
+        if (cleanTargetGroup) {
+          wfDedupeQuery = wfDedupeQuery.ilike("trigger_payload->>groupJid", `%${cleanTargetGroup}%`);
         }
 
         const { data: recentWfExec } = await wfDedupeQuery.limit(1).maybeSingle();
@@ -284,6 +312,9 @@ Deno.serve(async (req) => {
         if (cleanTargetPhone) {
           dedupeQuery = dedupeQuery.or(`trigger_context->>respondentPhone.ilike.%${cleanTargetPhone}%,trigger_context->>senderPhone.ilike.%${cleanTargetPhone}%`);
         }
+        if (cleanTargetGroup) {
+          dedupeQuery = dedupeQuery.ilike("trigger_context->>groupJid", `%${cleanTargetGroup}%`);
+        }
 
         const { data: recentExec } = await dedupeQuery.limit(1).maybeSingle();
 
@@ -301,7 +332,10 @@ Deno.serve(async (req) => {
           campaign_id: typedCampaign.id || typedSequence.id,
           user_id: typedSequence.user_id,
           status: "processing",
-          trigger_context: cleanTargetPhone ? { respondentPhone: cleanTargetPhone } : {},
+          trigger_context: {
+            ...(cleanTargetPhone ? { respondentPhone: cleanTargetPhone } : {}),
+            ...(cleanTargetGroup ? { groupJid: `${cleanTargetGroup}@g.us` } : {}),
+          },
           destinations: [],
           nodes_data: [],
           nodes_processed: 0,
@@ -513,130 +547,41 @@ Deno.serve(async (req) => {
         }
         const cleanDigits = cleanGroupJid.replace("-group", "").replace("@g.us", "").replace(/\D/g, "");
 
-        // REGRA SOLICITADA:
-        // Verifica se aquele ID de grupo informado está dentro das configurações do fluxo ou da pasta.
-        // 1. Tenta encontrar nos grupos vinculados à campanha (campaign_groups)
-        let matchedGroup = (existingLinkedGroups || []).find((g) => {
+        // O grupo informado na requisição (ou no destino customizado do nó) é sempre aceito:
+        // o fluxo não filtra por grupos/pastas configurados. Se o envio falhar, o erro é devolvido.
+        // Aqui só buscamos nome e instância do grupo para enriquecer o disparo.
+        const linkedMatch = (existingLinkedGroups || []).find((g) => {
           const gClean = (g.group_jid || "").replace("-group", "").replace("@g.us", "").replace(/\D/g, "");
           return gClean && gClean === cleanDigits;
         });
 
-        // 2. Tenta encontrar nos selectedGroupJids do fluxo (triggerConfig / sequence.trigger_config)
-        const allConfiguredSelectedJids = [
-          ...(selectedGroupJids || []),
-          ...((triggerConfig as any)?.selectedGroupJids || []),
-          ...((typedSequence?.trigger_config as any)?.selectedGroupJids || []),
-        ];
+        let groupName: string | null = linkedMatch?.group_name || null;
+        let groupInstanceId: string | null = linkedMatch?.instance_id || null;
 
-        const matchedInSelected = allConfiguredSelectedJids.find((j) => {
-          const jClean = String(j || "").replace("-group", "").replace("@g.us", "").replace(/\D/g, "");
-          return jClean && jClean === cleanDigits;
-        });
-
-        if (!matchedGroup && matchedInSelected) {
-          let groupName = "Grupo " + cleanDigits;
-          let instId = primaryInstanceId || null;
+        if (!linkedMatch) {
           try {
-            const { data: gc } = await supabase
+            const groupCompanyId = typedSequence.company_id || typedCampaign.company_id;
+            let gcQuery = supabase
               .from("group_campaigns")
               .select("id, name, group_name, group_jid, instance_id")
-              .or(`group_jid.eq.${cleanGroupJid},group_jid.ilike.%${cleanDigits}%`)
-              .limit(1)
-              .maybeSingle();
+              .or(`group_jid.eq.${cleanGroupJid},group_jid.ilike.%${cleanDigits}%`);
+            if (groupCompanyId) gcQuery = gcQuery.eq("company_id", groupCompanyId);
+            const { data: gc } = await gcQuery.limit(1).maybeSingle();
             if (gc) {
-              groupName = gc.group_name || gc.name || groupName;
-              instId = gc.instance_id || instId;
+              groupName = gc.group_name || gc.name || null;
+              groupInstanceId = gc.instance_id || null;
             }
           } catch (e) {
             console.warn("[TriggerSequence] Could not fetch group_campaigns metadata:", e);
           }
-
-          matchedGroup = {
-            group_jid: cleanGroupJid,
-            group_name: groupName,
-            instance_id: instId,
-          };
-          console.log(`[TriggerSequence] 🎯 Grupo validado em selectedGroupJids do fluxo: ${matchedGroup.group_name} (${cleanGroupJid})`);
         }
 
-        // 3. Se ainda não encontrou, verifica se o grupo está na mesma pasta do fluxo
-        if (!matchedGroup) {
-          try {
-            const { data: wfDef } = await supabase
-              .from("workflow_definitions")
-              .select("id, folder_id, company_id")
-              .or(`id.eq.${typedSequence.id},source_id.eq.${typedSequence.id}`)
-              .limit(1)
-              .maybeSingle();
-
-            if (wfDef?.folder_id) {
-              const { data: wfFolder } = await supabase
-                .from("workflow_folders")
-                .select("id, name")
-                .eq("id", wfDef.folder_id)
-                .maybeSingle();
-
-              if (wfFolder?.name) {
-                const { data: grpFolder } = await supabase
-                  .from("group_folders")
-                  .select("id, name")
-                  .eq("company_id", wfDef.company_id || typedSequence.company_id)
-                  .ilike("name", wfFolder.name)
-                  .limit(1)
-                  .maybeSingle();
-
-                if (grpFolder) {
-                  const { data: gcItem } = await supabase
-                    .from("group_campaigns")
-                    .select("id, name, group_name, group_jid, instance_id")
-                    .or(`group_jid.eq.${cleanGroupJid},group_jid.ilike.%${cleanDigits}%`)
-                    .limit(1)
-                    .maybeSingle();
-
-                  if (gcItem) {
-                    const { data: assign } = await supabase
-                      .from("group_folder_assignments")
-                      .select("id")
-                      .eq("folder_id", grpFolder.id)
-                      .eq("group_id", gcItem.id)
-                      .limit(1)
-                      .maybeSingle();
-
-                    if (assign) {
-                      matchedGroup = {
-                        group_jid: gcItem.group_jid || cleanGroupJid,
-                        group_name: gcItem.group_name || gcItem.name || ("Grupo " + cleanDigits),
-                        instance_id: gcItem.instance_id || primaryInstanceId || null,
-                      };
-                      console.log(`[TriggerSequence] 📁 Grupo validado via pasta compartilhada ("${wfFolder.name}"): ${matchedGroup.group_name}`);
-                    }
-                  }
-                }
-              }
-            }
-          } catch (folderCheckErr) {
-            console.warn("[TriggerSequence] Error in folder-based group validation:", folderCheckErr);
-          }
-        }
-
-        if (matchedGroup) {
-          console.log(`[TriggerSequence] 🎯 Grupo informado (${cleanGroupJid}) VALIDADO nas configurações do fluxo/pasta (${matchedGroup.group_name}). Enviando SOMENTE para ele!`);
-          targetGroups = [{
-            group_jid: matchedGroup.group_jid,
-            group_name: matchedGroup.group_name,
-            instance_id: matchedGroup.instance_id || primaryInstanceId || null,
-          }];
-        } else {
-          console.warn(`[TriggerSequence] ⚠️ Grupo informado (${cleanGroupJid}) NÃO pertence aos grupos configurados neste fluxo/pasta. Cancelando disparo para não enviar para outros grupos.`);
-          return new Response(
-            JSON.stringify({ 
-              success: true, 
-              skipped: true, 
-              message: `Grupo ${cleanGroupJid} não pertence a este fluxo/pasta. Envio cancelado para segurança.` 
-            }),
-            { status: 200, headers: { ...corsHeaders, "Content-Type": "application/json" } }
-          );
-        }
+        targetGroups = [{
+          group_jid: cleanGroupJid,
+          group_name: groupName || ("Grupo " + cleanDigits),
+          instance_id: groupInstanceId || primaryInstanceId || null,
+        }];
+        console.log(`[TriggerSequence] 🎯 Grupo informado na requisição (${cleanGroupJid}). Enviando SOMENTE para ele.`);
       } else if (selectedGroupJids && selectedGroupJids.length > 0) {
         // Target ALL groups configured in selectedGroupJids
         // Deduplicate by numeric identifier so both 123-group and 123@g.us aren't duplicated
@@ -723,6 +668,17 @@ Deno.serve(async (req) => {
         }];
 
     console.log(`[TriggerSequence] Resolved ${destinations.length} destination(s) for this trigger`);
+
+    if (destinations.length === 0) {
+      return new Response(
+        JSON.stringify({
+          error: "Nenhum grupo de destino",
+          message: "O fluxo está em modo grupo, mas a requisição não informou um grupo (group_jid / group_id / chat_id / link_do_grupo) e o fluxo não tem grupos configurados.",
+          sequenceId: typedSequence.id,
+        }),
+        { status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" } }
+      );
+    }
 
     const executeUrl = `${supabaseUrl}/functions/v1/execute-message`;
     const results: Array<{ groupJid: string; success: boolean; executeResult?: unknown; error?: unknown }> = [];
