@@ -1,6 +1,7 @@
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.49.4";
 import { normalizeGroupJids, normalizeTarget } from "./whatsapp-target.ts";
 import { callWahaDirect, isDirectInstanceAction, isDirectWahaConfigured } from "./waha-direct.ts";
+import { logProviderTraffic, parseForLog } from "./provider-traffic-log.ts";
 
 export interface RoutedRequest {
   url: string;
@@ -289,7 +290,8 @@ export async function callWhatsAppProvider(
   let resolvedInstanceToken = instanceToken;
   let resolvedInternalDbId = internalDbId;
   // Instância marcada para falar direto com o WAHA (instances.transport = 'direct'); ver _shared/waha-direct.ts.
-  let directInstance: { id: string; external_instance_id: string | null } | null = null;
+  let directInstance: { id: string; external_instance_id: string | null; user_id: string | null } | null = null;
+  let instanceUserId: string | null = null;
 
   try {
     const supabaseUrl = Deno.env.get("SUPABASE_URL");
@@ -316,8 +318,9 @@ export async function callWhatsAppProvider(
         resolvedInstanceId = instance.external_instance_id || instance.id || instanceId;
         resolvedInstanceToken = instance.external_instance_token || instanceToken;
         resolvedInternalDbId = instance.id;
+        instanceUserId = instance.user_id || null;
         if (instance.transport === "direct") {
-          directInstance = { id: instance.id, external_instance_id: instance.external_instance_id };
+          directInstance = { id: instance.id, external_instance_id: instance.external_instance_id, user_id: instanceUserId };
         }
 
         if (instance.user_id && triggerN8n) {
@@ -418,6 +421,18 @@ export async function callWhatsAppProvider(
   const timeoutMs = isMedia ? 120000 : 60000;
   const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
 
+  const startedAt = Date.now();
+  const traffic = {
+    route: "n8n" as const,
+    action: routed.action,
+    method: "POST",
+    url: targetUrl,
+    requestBody: n8nPayload,
+    startedAt,
+    instanceId: resolvedInternalDbId || null,
+    userId: instanceUserId,
+  };
+
   try {
     const response = await fetch(targetUrl, {
       method: "POST",
@@ -429,8 +444,20 @@ export async function callWhatsAppProvider(
     });
     clearTimeout(timeoutId);
 
-    if (response.ok && actualProvider === "waha") {
-      const responseText = await response.text();
+    // Lê a resposta uma vez, para registrar em Logs > WhatsApp e devolver a quem chamou.
+    const responseText = await response.text();
+    await logProviderTraffic({
+      ...traffic,
+      statusCode: response.status,
+      responseBody: parseForLog(responseText),
+      errorMessage: response.ok ? null : `HTTP ${response.status}`,
+    });
+
+    if (!response.ok) {
+      return new Response(responseText, { status: response.status, headers: { "Content-Type": response.headers.get("content-type") || "application/json" } });
+    }
+
+    if (actualProvider === "waha") {
       let data: any = null;
       try {
         data = responseText ? JSON.parse(responseText) : null;
@@ -470,11 +497,15 @@ export async function callWhatsAppProvider(
       });
     }
 
-    return response;
+    return new Response(responseText, { status: response.status, headers: { "Content-Type": response.headers.get("content-type") || "application/json" } });
   } catch (err: any) {
     clearTimeout(timeoutId);
+    const message = err.name === 'AbortError'
+      ? `N8N Webhook Timeout (Demorou mais de ${Math.round(timeoutMs / 1000)} segundos)`
+      : (err?.message || String(err));
+    await logProviderTraffic({ ...traffic, statusCode: 0, errorMessage: message });
     if (err.name === 'AbortError') {
-      throw new Error(`N8N Webhook Timeout (Demorou mais de ${Math.round(timeoutMs / 1000)} segundos)`);
+      throw new Error(message);
     }
     throw err;
   }
