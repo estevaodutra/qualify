@@ -1,6 +1,6 @@
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 import { getInstanceStatus, registerProviderWebhooks } from "../_shared/whatsapp-client.ts";
-import { shouldUnlinkSession, unlinkInstanceSession } from "../_shared/instance-session.ts";
+import { shouldUnlinkSession, statusSource, unlinkInstanceSession } from "../_shared/instance-session.ts";
 import { triggerSystemWebhook } from "../_shared/system-webhook.ts";
 
 const corsHeaders = {
@@ -65,13 +65,20 @@ Deno.serve(async (req) => {
     // Fetch status directly from WAHA for each instance
     const results = [];
     const isManualRequest = instanceIdsToRefresh.length > 0;
-    
+    const source = statusSource(isManualRequest ? "refresh-manual" : "cron-refresh");
+
     for (const inst of instances) {
       try {
-        const providerStatus = await getInstanceStatus(inst, isManualRequest);
+        // Sempre pela URL de webhook da conta, a mesma do botão "Atualizar status". Antes o cron
+        // (a cada 5 min) consultava o n8n central, que podia não reconhecer a sessão e derrubava
+        // a instância mesmo com o WhatsApp conectado.
+        const providerStatus = await getInstanceStatus(inst, true);
+        if (providerStatus.status === null) {
+          console.log(`[status-refresh] ${inst.name}: resposta sem estado conclusivo (${providerStatus.state || "vazio"}); status mantido.`);
+        }
         results.push({
           id: inst.external_instance_id,
-          connected: providerStatus.connected || false,
+          status: providerStatus.status ?? inst.status,
           paymentStatus: providerStatus.paymentStatus || "ACTIVE",
           due: providerStatus.due || new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString(),
           returnedId: providerStatus.returnedId,
@@ -84,7 +91,7 @@ Deno.serve(async (req) => {
         // Do NOT disconnect instance on temporary network or timeout errors
         results.push({
           id: inst.external_instance_id,
-          connected: inst.status === "connected",
+          status: inst.status,
           paymentStatus: inst.payment_status || "ACTIVE",
           due: inst.expiration_date || null,
           phone: inst.phone || null
@@ -103,13 +110,14 @@ Deno.serve(async (req) => {
       const instance = instances.find((i) => i.external_instance_id === result.id);
       if (!instance) continue;
 
-      const newStatus = result.connected ? "connected" : "disconnected";
+      const newStatus = result.status;
       const previousStatus = instance.status;
 
       const updates: Record<string, any> = {};
 
       if (newStatus !== previousStatus) {
         updates.status = newStatus;
+        updates.status_source = source;
       }
       if (result.paymentStatus) {
         updates.payment_status = result.paymentStatus;

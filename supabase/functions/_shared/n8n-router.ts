@@ -1,5 +1,6 @@
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.49.4";
 import { normalizeGroupJids, normalizeTarget } from "./whatsapp-target.ts";
+import { callWahaDirect, isDirectInstanceAction, isDirectWahaConfigured } from "./waha-direct.ts";
 
 export interface RoutedRequest {
   url: string;
@@ -287,13 +288,16 @@ export async function callWhatsAppProvider(
   let resolvedInstanceId = instanceId;
   let resolvedInstanceToken = instanceToken;
   let resolvedInternalDbId = internalDbId;
+  // Instância marcada para falar direto com o WAHA (instances.transport = 'direct'); ver _shared/waha-direct.ts.
+  let directInstance: { id: string; external_instance_id: string | null } | null = null;
 
   try {
     const supabaseUrl = Deno.env.get("SUPABASE_URL");
     const supabaseServiceKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY");
     if (supabaseUrl && supabaseServiceKey) {
       const supabase = createClient(supabaseUrl, supabaseServiceKey);
-      let query = supabase.from("instances").select("id, user_id, name, provider, external_instance_id, external_instance_token");
+      // "*" em vez de listar colunas: se a coluna transport ainda não existir (migration atrasada), a busca não quebra.
+      let query = supabase.from("instances").select("*");
       if (internalDbId) {
         query = query.eq("id", internalDbId);
       } else if (instanceId) {
@@ -312,6 +316,9 @@ export async function callWhatsAppProvider(
         resolvedInstanceId = instance.external_instance_id || instance.id || instanceId;
         resolvedInstanceToken = instance.external_instance_token || instanceToken;
         resolvedInternalDbId = instance.id;
+        if (instance.transport === "direct") {
+          directInstance = { id: instance.id, external_instance_id: instance.external_instance_id };
+        }
 
         if (instance.user_id && triggerN8n) {
           const categoryKey = getCategoryKeyForEndpoint(endpoint);
@@ -330,6 +337,20 @@ export async function callWhatsAppProvider(
     }
   } catch (dbErr: any) {
     console.error("[n8n-router] Error fetching webhook config from DB:", dbErr.message);
+  }
+
+  // Conexão direta com o WAHA: por enquanto só as ações da sessão (status, QR, pareamento, reiniciar,
+  // desconectar). O resto continua pelo n8n abaixo.
+  if (directInstance && isDirectInstanceAction(routed.action)) {
+    if (isDirectWahaConfigured()) {
+      try {
+        onRequest?.({ url: `WAHA direto: ${routed.action}`, method, body: content });
+      } catch (cbErr) {
+        console.warn("[n8n-router] onRequest callback failed (non-fatal):", cbErr);
+      }
+      return await callWahaDirect(routed.action, directInstance, content);
+    }
+    console.warn("[n8n-router] Instância em modo direto, mas WAHA_BASE_URL não está configurada: usando o n8n.");
   }
 
   // Normalizar JIDs de grupo de acordo com o provedor (WAHA sempre @g.us, nunca -group)
