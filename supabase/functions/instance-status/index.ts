@@ -1,5 +1,5 @@
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
-import { shouldUnlinkSession, unlinkInstanceSession } from "../_shared/instance-session.ts";
+import { shouldUnlinkSession, statusFromProviderState, statusSource, unlinkInstanceSession } from "../_shared/instance-session.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -144,13 +144,15 @@ Deno.serve(async (req) => {
     if (body.connected !== undefined) {
       resolvedStatus = (body.connected === true || String(body.connected).toLowerCase() === "true") ? "connected" : "disconnected";
     } else if (body.status) {
-      const s = String(body.status).toLowerCase();
-      if (s === "working" || s === "connected" || s === "connected_to_whatsapp") {
-        resolvedStatus = "connected";
-      } else if (s === "waiting connection" || s === "waitingconnection" || s === "scan_qr_code") {
-        resolvedStatus = "waiting connection";
-      } else {
-        resolvedStatus = "disconnected";
+      // Só estado reconhecido muda o status. Transitório (STARTING, RESUMING...) ou desconhecido não
+      // derruba a instância: antes, qualquer valor fora da lista virava "desconectado".
+      resolvedStatus = statusFromProviderState(String(body.status));
+      if (!resolvedStatus) {
+        console.log(`[instance-status] Estado '${body.status}' não é conclusivo; status mantido.`);
+        return new Response(
+          JSON.stringify({ success: true, ignored: true, reason: `Estado '${body.status}' não altera o status.` }),
+          { status: 200, headers: { ...corsHeaders, "Content-Type": "application/json" } }
+        );
       }
     }
 
@@ -223,7 +225,7 @@ Deno.serve(async (req) => {
     const previousStatus = instance.status;
     const instanceId = instance.id;
     
-    const updates: Record<string, any> = { status: resolvedStatus };
+    const updates: Record<string, any> = { status: resolvedStatus, status_source: statusSource("api-instance-status") };
     if (resolvedPhone) {
       updates.phone = resolvedPhone;
     }
@@ -232,7 +234,7 @@ Deno.serve(async (req) => {
     // e a reconexão precisa criar uma nova (ver _shared/instance-session.ts).
     const unlink = resolvedStatus === "disconnected" && shouldUnlinkSession(previousStatus, body.status);
     const { error: updateError } = unlink
-      ? await unlinkInstanceSession(supabase, instanceId)
+      ? await unlinkInstanceSession(supabase, instanceId, { status_source: updates.status_source })
       : await supabase
           .from("instances")
           .update(updates)

@@ -1,5 +1,6 @@
 import { callWhatsAppProvider } from "./n8n-router.ts";
 import { isGroupTarget, toContactNumber, toGroupJid } from "./whatsapp-target.ts";
+import { statusFromProviderState, type InstanceStatus } from "./instance-session.ts";
 
 export interface StandardizedPayload {
   action: string;
@@ -553,6 +554,12 @@ export async function groupGetMembers(instance: any, groupJid: string): Promise<
   return data;
 }
 
+function parseConnectedFlag(value: unknown): boolean | null {
+  if (value === true || String(value).toLowerCase() === "true") return true;
+  if (value === false || String(value).toLowerCase() === "false") return false;
+  return null;
+}
+
 // Fetch instance status
 export async function getInstanceStatus(instance: any, triggerN8n: boolean = true): Promise<any> {
   const { external_instance_id: id, external_instance_token: token } = instance;
@@ -574,7 +581,11 @@ export async function getInstanceStatus(instance: any, triggerN8n: boolean = tru
   }
 
   const data = await response.json();
-  const item = Array.isArray(data) ? data[0] : data;
+  let item = Array.isArray(data) ? data[0] : data;
+  // Resposta embrulhada pelo n8n ({ body: {...} } ou { data: {...} }), só quando o nível de cima não traz status.
+  const hasOwnStatus = item && (item.status !== undefined || item.state !== undefined || item.connected !== undefined || item.instance !== undefined);
+  if (!hasOwnStatus && item?.body && typeof item.body === "object" && !Array.isArray(item.body)) item = item.body;
+  else if (!hasOwnStatus && item?.data && typeof item.data === "object" && !Array.isArray(item.data)) item = item.data;
 
   if (!item || (typeof item === "object" && Object.keys(item).length === 0)) {
     throw new Error(`Empty or invalid response from provider for instance ${id}`);
@@ -582,28 +593,31 @@ export async function getInstanceStatus(instance: any, triggerN8n: boolean = tru
 
   // Formato com objeto "instance" (resposta legada do n8n)
   if (item?.instance) {
+    const flag = parseConnectedFlag(item.instance.connected);
     return {
-      connected: item.instance.connected === true || String(item.instance.connected).toLowerCase() === "true",
+      connected: flag,
+      status: flag === null ? null : (flag ? "connected" : "disconnected"),
       paymentStatus: "ACTIVE",
       due: null,
       returnedId: item.instance.id,
       returnedToken: item.instance.token,
-      phone: item.instance.connectedPhone || null
+      phone: item.instance.connectedPhone || null,
+      state: null,
     };
   }
 
-  // Check for WAHA format / generic n8n formats (including session_id, connected, phone, @lid)
+  // Formato WAHA / n8n genérico (session_id, status, connected, phone, @lid).
+  // status null = a resposta não permite concluir nada (estado transitório, desconhecido ou ausente):
+  // quem chama mantém o status atual. Antes, tudo que não dizia "conectado" derrubava a instância.
   const statusStr = String(item?.status || item?.state || item?.session?.status || "").toUpperCase();
-  const isTransient = ["STARTING", "INITIALIZING", "CONNECTING", "RESUMING", "PAIRING"].includes(statusStr);
-  
-  const isConnected =
-    item?.connected === true ||
-    String(item?.connected).toLowerCase() === "true" ||
-    statusStr === "WORKING" ||
-    statusStr === "CONNECTED" ||
-    statusStr === "CONNECTED_TO_WHATSAPP" ||
-    (isTransient && instance?.status === "connected");
-  
+  let status: InstanceStatus | null = statusFromProviderState(statusStr);
+  if (status === null) {
+    const flag = parseConnectedFlag(item?.connected);
+    if (flag === true) status = "connected";
+    // "connected: false" só vale quando a resposta não traz estado nenhum.
+    else if (flag === false && !statusStr) status = "disconnected";
+  }
+
   let phone = null;
   if (item?.phone) {
     phone = String(item.phone).replace(/\D/g, "");
@@ -619,7 +633,8 @@ export async function getInstanceStatus(instance: any, triggerN8n: boolean = tru
   const lid = item?.["@lid"] || item?.lid || item?.from_lid || null;
 
   return {
-    connected: isConnected,
+    connected: status === null ? null : status === "connected",
+    status,
     paymentStatus: "ACTIVE",
     due: null,
     returnedId: returnedId,

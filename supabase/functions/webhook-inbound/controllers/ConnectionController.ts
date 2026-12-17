@@ -1,6 +1,6 @@
 import { SupabaseClient } from "https://esm.sh/@supabase/supabase-js@2";
 import { triggerSystemWebhook } from "../../_shared/system-webhook.ts";
-import { shouldUnlinkSession, unlinkInstanceSession } from "../../_shared/instance-session.ts";
+import { shouldUnlinkSession, statusSource, unlinkInstanceSession } from "../../_shared/instance-session.ts";
 import { type EventContext, type ClassificationResult } from "../../_shared/event-classifier.ts";
 
 export async function processConnectionEvent(
@@ -63,7 +63,7 @@ export async function processConnectionEvent(
       const statusChanged = newStatus !== instance.status;
       console.log(`[ConnectionController] Updating instance ${instance.id} status to ${newStatus} (changed: ${statusChanged})`);
       
-      const updates: Record<string, any> = { status: newStatus };
+      const updates: Record<string, any> = { status: newStatus, status_source: statusSource("webhook") };
       if (newStatus === "connected" && (eventBody?.phone || rawEvent.phone)) {
         updates.phone = eventBody?.phone || rawEvent.phone;
       }
@@ -71,7 +71,7 @@ export async function processConnectionEvent(
       // Sessão que caiu de verdade: o WAHA apaga a sessão, então o vínculo sai junto (ver _shared/instance-session.ts).
       const unlink = newStatus === "disconnected" && shouldUnlinkSession(instance.status, providerState);
       const { error: updateError } = unlink
-        ? await unlinkInstanceSession(supabase, instance.id)
+        ? await unlinkInstanceSession(supabase, instance.id, { status_source: updates.status_source })
         : await supabase
             .from("instances")
             .update(updates)

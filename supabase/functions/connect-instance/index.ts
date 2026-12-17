@@ -1,7 +1,7 @@
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.49.4";
 import { callWhatsAppProvider } from "../_shared/n8n-router.ts";
 import { triggerSystemWebhook } from "../_shared/system-webhook.ts";
-import { unlinkInstanceSession } from "../_shared/instance-session.ts";
+import { statusSource, unlinkInstanceSession } from "../_shared/instance-session.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -123,7 +123,7 @@ Deno.serve(async (req) => {
 
       // 2. Desvincula: o WAHA apaga a sessão ao desconectar, então a próxima conexão cria uma nova
       // (ver _shared/instance-session.ts).
-      const { error: dbError } = await unlinkInstanceSession(adminClient, instanceId);
+      const { error: dbError } = await unlinkInstanceSession(adminClient, instanceId, { status_source: statusSource("manual-disconnect") });
       if (!dbError) {
         await triggerSystemWebhook(adminClient, "instance.disconnected", {
           id: instanceId,
