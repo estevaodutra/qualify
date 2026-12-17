@@ -15,6 +15,11 @@ export interface ApiLog {
   requestBody?: object;
   responseBody?: object;
   errorMessage?: string;
+  /** Chamada da Qualify ao WhatsApp: 'n8n' ou 'waha-direct' (null nas requisições recebidas). */
+  route?: string | null;
+  /** Ação da Qualify, ex.: instance.qrcode, message.send_text. */
+  action?: string | null;
+  instanceId?: string | null;
 }
 
 interface DbApiLog {
@@ -30,6 +35,9 @@ interface DbApiLog {
   response_body: object | null;
   error_message: string | null;
   user_id: string | null;
+  route?: string | null;
+  action?: string | null;
+  instance_id?: string | null;
 }
 
 function transformDbToFrontend(dbLog: DbApiLog): ApiLog {
@@ -46,6 +54,9 @@ function transformDbToFrontend(dbLog: DbApiLog): ApiLog {
     requestBody: dbLog.request_body || undefined,
     responseBody: dbLog.response_body || undefined,
     errorMessage: dbLog.error_message || undefined,
+    route: dbLog.route ?? null,
+    action: dbLog.action ?? null,
+    instanceId: dbLog.instance_id ?? null,
   };
 }
 

@@ -161,8 +161,10 @@ export default function Logs() {
 
     // Map API logs (Webhook calls & API requests)
     for (const a of apiLogs) {
-      const isExternalWebhookOut = a.endpoint.startsWith("http://") || a.endpoint.startsWith("https://") || a.endpoint.includes("system-webhook");
+      const isExternalWebhookOut = !!a.route || a.endpoint.startsWith("http://") || a.endpoint.startsWith("https://") || a.endpoint.includes("system-webhook");
       const direction: "input" | "output" = isExternalWebhookOut ? "output" : "input";
+      // Chamada da Qualify ao WhatsApp: mostra por onde passou (n8n ou WAHA direto) e a ação.
+      const routeLabel = a.route === "waha-direct" ? "WAHA direto" : a.route === "n8n" ? "n8n" : null;
       const rawDate = a.createdAt || a.timestamp;
 
       let formattedDate = a.timestamp;
@@ -179,9 +181,11 @@ export default function Logs() {
         rawDate,
         formattedDate,
         direction,
-        source: a.apiKeyName && a.apiKeyName !== "API Key" ? a.apiKeyName : (a.ipAddress && a.ipAddress !== "Unknown" ? a.ipAddress : (direction === "input" ? "Webhook" : "Sistema")),
+        source: routeLabel
+          ? `Qualify → ${routeLabel}`
+          : (a.apiKeyName && a.apiKeyName !== "API Key" ? a.apiKeyName : (a.ipAddress && a.ipAddress !== "Unknown" ? a.ipAddress : (direction === "input" ? "Webhook" : "Sistema"))),
         destination: a.endpoint,
-        type: a.method,
+        type: a.action ? `${a.method} · ${a.action}` : a.method,
         status: `${a.statusCode}`,
         statusCode: a.statusCode,
         responseTimeMs: a.responseTime,

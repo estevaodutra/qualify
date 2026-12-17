@@ -13,6 +13,7 @@
 // mensagens recebidas continuarem chegando enquanto a entrada ainda passa pelo n8n.
 
 import { normalizeState } from "./instance-session.ts";
+import { logProviderTraffic, parseForLog } from "./provider-traffic-log.ts";
 
 const DIRECT_ACTIONS = new Set([
   "instance.status",
@@ -46,23 +47,45 @@ function baseUrl(): string {
   return String(Deno.env.get("WAHA_BASE_URL") || "").replace(/\/+$/, "");
 }
 
-async function wahaFetch(path: string, init: { method?: string; body?: unknown } = {}): Promise<Response> {
+/** Dados da chamada, para registrar cada requisição ao WAHA em Logs > WhatsApp. */
+interface Ctx {
+  action: string;
+  instanceId: string;
+  userId: string | null;
+}
+
+async function wahaFetch(ctx: Ctx, path: string, init: { method?: string; body?: unknown } = {}): Promise<Response> {
   const headers: Record<string, string> = { Accept: "application/json" };
   const apiKey = Deno.env.get("WAHA_API_KEY");
   if (apiKey) headers["X-Api-Key"] = apiKey;
   if (init.body !== undefined) headers["Content-Type"] = "application/json";
 
+  const method = init.method || "GET";
+  const url = `${baseUrl()}${path}`;
+  const traffic = { route: "waha-direct" as const, action: ctx.action, method, url, requestBody: init.body ?? null, startedAt: Date.now(), instanceId: ctx.instanceId, userId: ctx.userId };
+
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
   try {
-    return await fetch(`${baseUrl()}${path}`, {
-      method: init.method || "GET",
+    const response = await fetch(url, {
+      method,
       headers,
       body: init.body !== undefined ? JSON.stringify(init.body) : undefined,
       signal: controller.signal,
     });
+    // Lê a resposta para o log e devolve uma cópia com o mesmo conteúdo.
+    const text = await response.text();
+    await logProviderTraffic({
+      ...traffic,
+      statusCode: response.status,
+      responseBody: parseForLog(text),
+      errorMessage: response.ok ? null : `HTTP ${response.status}`,
+    });
+    return new Response(text, { status: response.status, headers: { "Content-Type": response.headers.get("content-type") || "application/json" } });
   } catch (err: any) {
-    if (err?.name === "AbortError") throw new Error(`WAHA timeout (${REQUEST_TIMEOUT_MS / 1000}s) em ${path}`);
+    const message = err?.name === "AbortError" ? `WAHA timeout (${REQUEST_TIMEOUT_MS / 1000}s) em ${path}` : (err?.message || String(err));
+    await logProviderTraffic({ ...traffic, statusCode: 0, errorMessage: message });
+    if (err?.name === "AbortError") throw new Error(message);
     throw err;
   } finally {
     clearTimeout(timeoutId);
@@ -81,19 +104,19 @@ function json(data: unknown, status = 200): Response {
 
 const sessionPath = (session: string) => `/api/sessions/${encodeURIComponent(session)}`;
 
-async function getSession(session: string): Promise<{ status: number; data: any }> {
-  const response = await wahaFetch(sessionPath(session));
+async function getSession(ctx: Ctx, session: string): Promise<{ status: number; data: any }> {
+  const response = await wahaFetch(ctx, sessionPath(session));
   return { status: response.status, data: await readJson(response) };
 }
 
 /** Webhooks para uma sessão nova: o da variável de ambiente ou os de uma sessão que já existe. */
-async function webhooksForNewSession(): Promise<unknown[]> {
+async function webhooksForNewSession(ctx: Ctx): Promise<unknown[]> {
   const envUrl = Deno.env.get("WAHA_SESSION_WEBHOOK_URL");
   if (envUrl) {
     return [{ url: envUrl, events: ["message", "message.any", "message.ack", "message.reaction", "message.revoked", "session.status", "group.v2.join", "group.v2.leave", "group.v2.participants", "group.v2.update", "poll.vote", "call.received"] }];
   }
   try {
-    const response = await wahaFetch("/api/sessions?all=true");
+    const response = await wahaFetch(ctx, "/api/sessions?all=true");
     const sessions = await readJson(response);
     if (Array.isArray(sessions)) {
       const withWebhooks = sessions.find((s: any) => Array.isArray(s?.config?.webhooks) && s.config.webhooks.length > 0);
@@ -107,12 +130,12 @@ async function webhooksForNewSession(): Promise<unknown[]> {
 }
 
 /** Garante que a sessão existe e está iniciada; espera ela sair dos estados de inicialização. */
-async function ensureSessionStarted(session: string): Promise<{ state: string; data: any }> {
-  let { status, data } = await getSession(session);
+async function ensureSessionStarted(ctx: Ctx, session: string): Promise<{ state: string; data: any }> {
+  let { status, data } = await getSession(ctx, session);
 
   if (status === 404) {
-    const webhooks = await webhooksForNewSession();
-    const created = await wahaFetch("/api/sessions", {
+    const webhooks = await webhooksForNewSession(ctx);
+    const created = await wahaFetch(ctx, "/api/sessions", {
       method: "POST",
       body: { name: session, start: true, config: webhooks.length > 0 ? { webhooks } : {} },
     });
@@ -125,15 +148,15 @@ async function ensureSessionStarted(session: string): Promise<{ state: string; d
   } else {
     const state = normalizeState(data?.status);
     if (state === "STOPPED") {
-      await wahaFetch(`${sessionPath(session)}/start`, { method: "POST" });
+      await wahaFetch(ctx, `${sessionPath(session)}/start`, { method: "POST" });
     } else if (state === "FAILED") {
-      await wahaFetch(`${sessionPath(session)}/restart`, { method: "POST" });
+      await wahaFetch(ctx, `${sessionPath(session)}/restart`, { method: "POST" });
     }
   }
 
   const deadline = Date.now() + READY_WAIT_MS;
   while (true) {
-    ({ status, data } = await getSession(session));
+    ({ status, data } = await getSession(ctx, session));
     const state = normalizeState(data?.status);
     if (state === "WORKING" || state === "SCAN_QR_CODE" || Date.now() > deadline) return { state, data };
     await new Promise((r) => setTimeout(r, READY_POLL_MS));
@@ -146,8 +169,8 @@ function phoneFromMe(me: any): string | null {
   return digits || null;
 }
 
-async function handleStatus(session: string): Promise<Response> {
-  const { status, data } = await getSession(session);
+async function handleStatus(ctx: Ctx, session: string): Promise<Response> {
+  const { status, data } = await getSession(ctx, session);
   if (status !== 200) {
     // Sem resposta clara do WAHA: erro, para quem chama manter o status atual (ver refresh-instance-status).
     return json({ error: `WAHA respondeu HTTP ${status}`, details: data }, status >= 400 ? status : 502);
@@ -161,8 +184,8 @@ async function handleStatus(session: string): Promise<Response> {
   });
 }
 
-async function handleQrCode(session: string): Promise<Response> {
-  const { state, data } = await ensureSessionStarted(session);
+async function handleQrCode(ctx: Ctx, session: string): Promise<Response> {
+  const { state, data } = await ensureSessionStarted(ctx, session);
   if (state === "WORKING") {
     return json({ connected: true, status: state, phone: phoneFromMe(data?.me), instance: { id: session } });
   }
@@ -170,7 +193,7 @@ async function handleQrCode(session: string): Promise<Response> {
     return json({ error: `A sessão ainda está em ${state || "estado desconhecido"}. Tente de novo em alguns segundos.`, instance: { id: session } }, 409);
   }
 
-  const response = await wahaFetch(`/api/${encodeURIComponent(session)}/auth/qr?format=image`);
+  const response = await wahaFetch(ctx, `/api/${encodeURIComponent(session)}/auth/qr?format=image`);
   const qr = await readJson(response);
   if (!response.ok || !qr?.data) {
     return json({ error: `WAHA não devolveu o QR code (HTTP ${response.status})`, details: qr, instance: { id: session } }, response.ok ? 502 : response.status);
@@ -182,14 +205,14 @@ async function handleQrCode(session: string): Promise<Response> {
   });
 }
 
-async function handlePairingCode(session: string, phone: string): Promise<Response> {
+async function handlePairingCode(ctx: Ctx, session: string, phone: string): Promise<Response> {
   if (!phone) return json({ error: "Informe o telefone para gerar o código de pareamento." }, 400);
-  const { state, data } = await ensureSessionStarted(session);
+  const { state, data } = await ensureSessionStarted(ctx, session);
   if (state === "WORKING") {
     return json({ connected: true, status: state, phone: phoneFromMe(data?.me), instance: { id: session } });
   }
 
-  const response = await wahaFetch(`/api/${encodeURIComponent(session)}/auth/request-code`, {
+  const response = await wahaFetch(ctx, `/api/${encodeURIComponent(session)}/auth/request-code`, {
     method: "POST",
     body: { phoneNumber: phone },
   });
@@ -200,42 +223,43 @@ async function handlePairingCode(session: string, phone: string): Promise<Respon
   return json({ instance: { id: session }, status: state, code: result.code });
 }
 
-async function handleRestart(session: string): Promise<Response> {
-  const response = await wahaFetch(`${sessionPath(session)}/restart`, { method: "POST" });
+async function handleRestart(ctx: Ctx, session: string): Promise<Response> {
+  const response = await wahaFetch(ctx, `${sessionPath(session)}/restart`, { method: "POST" });
   return json(await readJson(response) ?? { success: response.ok }, response.status);
 }
 
 /** Desconecta de vez: sai do WhatsApp e apaga a sessão no WAHA (a Qualify desvincula em seguida). */
-async function handleDisconnect(session: string): Promise<Response> {
-  const logout = await wahaFetch(`${sessionPath(session)}/logout`, { method: "POST" });
+async function handleDisconnect(ctx: Ctx, session: string): Promise<Response> {
+  const logout = await wahaFetch(ctx, `${sessionPath(session)}/logout`, { method: "POST" });
   if (!logout.ok && logout.status !== 404) {
     console.warn(`[waha-direct] Logout da sessão ${session} devolveu HTTP ${logout.status}`);
   }
-  const removed = await wahaFetch(sessionPath(session), { method: "DELETE" });
+  const removed = await wahaFetch(ctx, sessionPath(session), { method: "DELETE" });
   const ok = removed.ok || removed.status === 404;
   return json({ success: ok, session_id: session }, ok ? 200 : removed.status);
 }
 
 export async function callWahaDirect(
   action: string,
-  instance: { id: string; external_instance_id?: string | null },
+  instance: { id: string; external_instance_id?: string | null; user_id?: string | null },
   content: Record<string, any>,
 ): Promise<Response> {
   const session = directSessionName(instance);
+  const ctx: Ctx = { action, instanceId: instance.id, userId: instance.user_id ?? null };
   console.log(`[waha-direct] ${action} -> sessão ${session}`);
 
   switch (action) {
     case "instance.status":
-      return handleStatus(session);
+      return handleStatus(ctx, session);
     case "instance.qrcode":
     case "instance.connect":
-      return handleQrCode(session);
+      return handleQrCode(ctx, session);
     case "instance.connection.pairing-code":
-      return handlePairingCode(session, String(content?.phone || "").replace(/\D/g, ""));
+      return handlePairingCode(ctx, session, String(content?.phone || "").replace(/\D/g, ""));
     case "instance.restart":
-      return handleRestart(session);
+      return handleRestart(ctx, session);
     case "instance.disconnect":
-      return handleDisconnect(session);
+      return handleDisconnect(ctx, session);
     default:
       throw new Error(`Ação ${action} ainda não tem chamada direta ao WAHA`);
   }
