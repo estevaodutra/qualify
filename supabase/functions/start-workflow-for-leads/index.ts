@@ -66,6 +66,9 @@ Deno.serve(async (req) => {
     let successCount = 0;
     let failCount = 0;
 
+    // Muitos leads: roda em segundo plano e responde na hora. Antes tudo rodava dentro da mesma
+    // chamada (cada fluxo leva segundos) e a função era cortada no meio: parte dos leads nunca começava.
+    const runAll = async () => {
     for (const lead of leads) {
       if (!lead.phone) {
         console.warn(`[StartWorkflowForLeads] Skipping lead ${lead.name || lead.id}: missing phone number`);
@@ -206,6 +209,26 @@ Deno.serve(async (req) => {
         failCount++;
       }
     }
+    };
+
+    const BACKGROUND_THRESHOLD = 5;
+    if (leads.length > BACKGROUND_THRESHOLD) {
+        const bg = runAll().then(() => console.log(`[StartWorkflowForLeads] Lote concluído: ${successCount} ok, ${failCount} falhas`));
+        // deno-lint-ignore no-explicit-any
+        const er = (globalThis as any).EdgeRuntime;
+        if (er?.waitUntil) er.waitUntil(bg);
+        return new Response(
+          JSON.stringify({
+            success: true,
+            background: true,
+            message: `Fluxo sendo iniciado para ${leads.length} contatos em segundo plano.`,
+            successCount: leads.length,
+            failCount: 0,
+          }),
+          { headers: { ...corsHeaders, "Content-Type": "application/json" } }
+        );
+    }
+    await runAll();
 
     return new Response(
       JSON.stringify({

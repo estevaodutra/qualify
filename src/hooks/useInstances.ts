@@ -255,6 +255,13 @@ export function useInstances() {
   // Delete instance mutation
   const deleteInstanceMutation = useMutation({
     mutationFn: async (id: string) => {
+      // Encerra a sessão no WAHA antes de apagar a linha. Antes a sessão ficava rodando: o número
+      // continuava vinculado e os eventos chegavam sem instância (mensagens descartadas).
+      try {
+        await supabase.functions.invoke("connect-instance", { body: { instanceId: id, method: "disconnect" } });
+      } catch (err) {
+        console.warn("Não foi possível encerrar a sessão antes de excluir (segue com a exclusão):", err);
+      }
       const { error, count } = await supabase.from("instances").delete({ count: "exact" }).eq("id", id);
 
       if (error) throw error;

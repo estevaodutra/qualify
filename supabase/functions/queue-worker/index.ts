@@ -46,7 +46,9 @@ Deno.serve(async (req) => {
       try {
         // Nova tentativa de algo que já chegou ao WhatsApp (a cópia devolvida pelo WAHA já gravou o
         // id na mensagem): não reenvia, só fecha o item.
-        if (chatMessageId && item.attempts > 0) {
+        // Confere sempre (não só a partir da 2ª tentativa): um item devolvido pelo cron depois de o
+        // worker cair no meio do envio pode já ter chegado ao WhatsApp.
+        if (chatMessageId) {
           const { data: chatMsg } = await adminClient
             .from("chat_messages")
             .select("message_id")
@@ -65,9 +67,24 @@ Deno.serve(async (req) => {
         // Fetch instance details
         const { data: inst, error: instErr } = await adminClient
           .from("instances")
-          .select("id, name, phone, provider, external_instance_id, external_instance_token, company_id")
+          .select("id, name, phone, provider, status, external_instance_id, external_instance_token, company_id")
           .eq("id", item.instance_id)
           .single();
+
+        // Conexão fora do ar: adia 2 min sem gastar tentativa. Antes as 3 tentativas se esgotavam em
+        // ~3 min e a mensagem falhava de vez (ou saía por uma sessão caída).
+        if (inst && inst.status !== "connected") {
+          await adminClient
+            .from("message_queue")
+            .update({
+              status: 'pending',
+              scheduled_at: new Date(Date.now() + 2 * 60 * 1000).toISOString(),
+              error_message: `Conexão ${inst.name} está ${inst.status || "fora do ar"}; envio adiado.`,
+            })
+            .eq("id", item.queue_id);
+          results.push({ id: item.queue_id, status: 'deferred', note: 'instance_not_connected' });
+          continue;
+        }
 
         if (instErr || !inst?.external_instance_id) {
           throw new Error("Instance configuration or credentials not found (Missing ID)");

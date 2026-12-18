@@ -2336,6 +2336,28 @@ Deno.serve(async (req) => {
       const effectivePhone = (triggerContext?.respondentPhone || triggerContext?.contactPhone || "") as string;
       const cleanTriggerPhone = effectivePhone ? effectivePhone.replace(/\D/g, "") : "";
 
+      // Trava de início (30 s) por fluxo + lead: dois eventos chegando juntos passavam ambos pela
+      // checagem abaixo (consulta e depois insere) e o lead recebia o fluxo em dobro.
+      if (effectiveSequenceId && (effectiveLeadId || cleanTriggerPhone) && !isResumedExecution && !isManualNodeExecution && !triggerContext?.isTest) {
+        const lockKey = `${effectiveSequenceId}:${effectiveLeadId || cleanTriggerPhone}`;
+        try {
+          await supabase.from("workflow_start_locks")
+            .delete()
+            .eq("lock_key", lockKey)
+            .lt("created_at", new Date(Date.now() - 30000).toISOString());
+          const { error: lockError } = await supabase.from("workflow_start_locks").insert({ lock_key: lockKey });
+          if (lockError && (lockError as any).code === "23505") {
+            console.log(`[ExecuteMessage] Início duplicado do fluxo ${effectiveSequenceId} para ${effectiveLeadId || cleanTriggerPhone} ignorado (trava).`);
+            return new Response(
+              JSON.stringify({ success: true, deduplicated: true, message: "Fluxo já iniciado para este contato agora há pouco." }),
+              { headers: { ...corsHeaders, "Content-Type": "application/json" } }
+            );
+          }
+        } catch (lockErr) {
+          console.warn("[ExecuteMessage] Trava de início indisponível (segue sem ela):", lockErr);
+        }
+      }
+
       if (effectiveSequenceId && (effectiveLeadId || cleanTriggerPhone)) {
         try {
           let existingExecQuery = supabase
@@ -5051,7 +5073,7 @@ Deno.serve(async (req) => {
 
         // ============= CONTENT CONTAINER NODES =============
         if (node.node_type === "content") {
-          const subMessages = (node.config?.messages as any[]) || [];
+          const subMessages = legacyContentMessages(node.config);
           
           // Special case: if it contains only a single delay, treat it exactly as a standalone delay node
           if (subMessages.length === 1 && subMessages[0]?.type === "delay") {
@@ -5108,8 +5130,8 @@ Deno.serve(async (req) => {
                 
               if (saveError) {
                 console.error("[ExecuteMessage] Failed to save execution state:", saveError);
-                const effectiveDelay = Math.min(delayMs, MAX_DELAY_MS);
-                await new Promise(resolve => setTimeout(resolve, effectiveDelay));
+                // Não segue o fluxo na hora se a espera não pôde ser agendada.
+                throw new Error(`Não foi possível agendar a espera: ${saveError.message}`);
               } else {
                 console.log(`[ExecuteMessage] ✅ Execution ${savedExecution.id} paused inside single-action content node, will resume at ${resumeAt.toISOString()}`);
                 await logNodeExecution(supabase, {
@@ -5204,17 +5226,35 @@ Deno.serve(async (req) => {
           const sentRequests: Array<Record<string, unknown>> = [];
           let hasSentUserInputInSubMessages = false;
           let userInputSubMsgConfig: any = null;
-          
-          for (const subMsg of subMessages) {
+          // Itens do bloco que ficam depois de uma "Entrada do usuário": antes eram perdidos (a
+          // retomada ia para o próximo bloco). Agora a retomada volta a este bloco a partir daqui.
+          let pendingSubIndex: number | null = null;
+          let pendingDelaySub: { index: number; delayMs: number } | null = null;
+          let subStartIndex = 0;
+          if (triggerContext?.resumeContentNodeId === node.id && typeof triggerContext?.resumeSubIndex === "number") {
+            subStartIndex = Math.max(0, triggerContext.resumeSubIndex);
+            delete (triggerContext as any).resumeSubIndex;
+            delete (triggerContext as any).resumeContentNodeId;
+            console.log(`[ExecuteMessage] Retomando bloco ${node.id} a partir do item ${subStartIndex}`);
+          }
+
+          for (let subIdx = subStartIndex; subIdx < subMessages.length; subIdx++) {
+            const subMsg = subMessages[subIdx];
             const subNodeType = subMsg.type || "message";
             
             // Inline delay handling inside a list of sub-messages
             if (subNodeType === "delay") {
               const delayMs = calculateDelayMs(subMsg);
-              const sleepTime = Math.min(delayMs, 20000); // Cap at 20 seconds to prevent Edge Function timeouts
-              console.log(`[ExecuteMessage] ⏱️ Inline delay in content node: waiting ${sleepTime}ms`);
-              if (sleepTime > 0) {
-                await new Promise(resolve => setTimeout(resolve, sleepTime));
+              if (delayMs > MAX_DELAY_MS) {
+                // Atraso longo dentro do bloco: pausa e volta a este bloco no item seguinte
+                // (antes era cortado para 20 s e o resto saía quase na hora).
+                pendingDelaySub = { index: subIdx + 1, delayMs };
+                break;
+              }
+              console.log(`[ExecuteMessage] ⏱️ Inline delay in content node: waiting ${delayMs}ms`);
+              if (delayMs > 0) {
+                accumulatedDelayMs += delayMs; // espera não conta como tempo de processamento
+                await new Promise(resolve => setTimeout(resolve, delayMs));
               }
               continue;
             }
@@ -5564,6 +5604,7 @@ Deno.serve(async (req) => {
             }
 
             if (isUserInputSubNode) {
+              if (subIdx + 1 < subMessages.length) pendingSubIndex = subIdx + 1;
               break;
             }
           }
@@ -5584,6 +5625,46 @@ Deno.serve(async (req) => {
             nodesFailed++;
             console.log(`[ExecuteMessage] ❌ Content node ${node.id} sub-message failed, aborting sequence continuation.`);
             break;
+          }
+
+          // Atraso longo dentro do bloco: grava a pausa; o agendador retoma ESTE bloco no item seguinte.
+          if (pendingDelaySub) {
+            const resumeAt = new Date(Date.now() + pendingDelaySub.delayMs);
+            const { error: blockPauseError } = await supabase
+              .from("sequence_executions")
+              .upsert({
+                id: workflowExecutionId,
+                user_id: userId,
+                campaign_id: effectiveCampaignId,
+                sequence_id: effectiveSequenceId,
+                message_id: typedMessage?.id || null,
+                current_node_id: node.id,
+                current_node_index: Math.max(0, sortedNodes.findIndex(n => n.id === node.id)),
+                trigger_context: {
+                  ...(triggerContext || {}),
+                  instanceId: activeInstanceId,
+                  resumeNodeId: node.id,
+                  resumeContentNodeId: node.id,
+                  resumeSubIndex: pendingDelaySub.index,
+                  waitingType: "delay",
+                  delayNodeId: node.id,
+                  delayDurationMs: pendingDelaySub.delayMs,
+                },
+                nodes_data: sortedNodes,
+                destinations: activeDestinations,
+                status: "paused",
+                resume_at: resumeAt.toISOString(),
+                nodes_processed: nodesProcessed + 1,
+                nodes_failed: nodesFailed,
+              });
+            if (blockPauseError) {
+              throw new Error(`Não foi possível agendar a espera dentro do bloco: ${blockPauseError.message}`);
+            }
+            await supabase.from("workflow_executions").update({ status: "waiting" }).eq("id", workflowExecutionId);
+            return new Response(
+              JSON.stringify({ success: true, status: "paused", executionId: workflowExecutionId, resumeAt: resumeAt.toISOString() }),
+              { headers: { ...corsHeaders, "Content-Type": "application/json" } }
+            );
           }
 
           // If a user_input message was sent in this content node, pause to wait for reply
@@ -5647,7 +5728,10 @@ Deno.serve(async (req) => {
                   timeoutNodeId: timeoutNodeId,
                   waitingType: "user_input",
                   timeoutMs: timeoutMs,
-                  expiresAt: new Date(Date.now() + timeoutMs).toISOString()
+                  expiresAt: new Date(Date.now() + timeoutMs).toISOString(),
+                  // Itens restantes deste bloco (depois da pergunta): a resposta volta para cá.
+                  resumeContentNodeId: pendingSubIndex !== null ? node.id : null,
+                  resumeSubIndex: pendingSubIndex,
                 }
               })
               .eq("id", workflowExecutionId);
@@ -7079,4 +7163,26 @@ Deno.serve(async (req) => {
 /** Nome de campo vira texto literal na expressão (ex.: "Interesse (produto)" quebrava o fluxo). */
 function escapeRegExp(value: string): string {
   return String(value).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * Bloco "content" vindo dos disparos antigos (migração 20260706100700) guarda a mensagem solta em
+ * config.contentType/content/caption/url, sem config.messages. Antes o bloco era tratado como
+ * vazio e o disparo rodava as esperas sem enviar nada.
+ */
+function legacyContentMessages(config: any): any[] {
+  const messages = config?.messages;
+  if (Array.isArray(messages) && messages.length > 0) return messages;
+  if (!config || (!config.contentType && !config.content && !config.url)) return Array.isArray(messages) ? messages : [];
+  const rawType = String(config.contentType || "text");
+  const type = rawType === "text" || rawType === "message" ? "message" : rawType;
+  return [{
+    id: "legacy",
+    type,
+    content: config.content ?? config.caption ?? "",
+    caption: config.caption ?? undefined,
+    url: config.url ?? undefined,
+    mediaUrl: config.url ?? undefined,
+    buttons: config.buttons ?? undefined,
+  }];
 }

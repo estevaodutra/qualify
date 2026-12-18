@@ -292,7 +292,21 @@ export async function processMessageEvent(
           c.condition_path !== "timeout" && c.condition_path !== "error"
         ) || (connections || [])[0];
 
-        const nextNodeId = successConn?.target_node_id || null;
+        let nextNodeId = successConn?.target_node_id || null;
+
+        // Pergunta no meio de um bloco "Mensagem": a resposta volta ao mesmo bloco para enviar os
+        // itens que vinham depois dela (o motor guarda resumeContentNodeId/resumeSubIndex).
+        if (pendingInput.execution_id) {
+          const { data: waitingRun } = await supabase
+            .from("workflow_executions")
+            .select("trigger_payload")
+            .eq("id", pendingInput.execution_id)
+            .maybeSingle();
+          const tp = (waitingRun?.trigger_payload || {}) as Record<string, any>;
+          if (tp.resumeContentNodeId && tp.resumeContentNodeId === pendingInput.node_id && typeof tp.resumeSubIndex === "number") {
+            nextNodeId = pendingInput.node_id;
+          }
+        }
         const effectivePhone = (pendingInput.phone || cleanPhone || "").replace(/\D/g, "");
         const respondentName = (context.senderName || context.chatName || "") as string;
 

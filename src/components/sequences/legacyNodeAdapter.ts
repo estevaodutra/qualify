@@ -35,8 +35,32 @@ export function liftLegacyNode(node: LocalNode): LocalNode {
     }
   } else if (processed.nodeType === "content") {
     // Already migrated to container, ensure messages array exists
-    if (!processed.config.messages) {
-      processed = { ...processed, config: { ...processed.config, messages: [] } };
+    const existing = processed.config.messages as unknown[] | undefined;
+    if (!Array.isArray(existing) || existing.length === 0) {
+      // Disparos antigos migrados guardam a mensagem solta (contentType/content/caption/url):
+      // vira 1 mensagem do bloco, em vez de um bloco vazio.
+      const cfg = processed.config as Record<string, unknown>;
+      const hasLegacy = !!(cfg.contentType || cfg.content || cfg.url);
+      if (hasLegacy) {
+        const rawType = String(cfg.contentType || "text");
+        const { contentType: _ct, content, caption, url, buttons, ...rest } = cfg;
+        processed = {
+          ...processed,
+          config: {
+            ...rest,
+            messages: [{
+              id: Math.random().toString(36).substring(2, 9),
+              type: rawType === "text" ? "message" : rawType,
+              content: content ?? caption ?? "",
+              ...(caption ? { caption } : {}),
+              ...(url ? { url, mediaUrl: url } : {}),
+              ...(buttons ? { buttons } : {}),
+            }],
+          },
+        };
+      } else if (!existing) {
+        processed = { ...processed, config: { ...processed.config, messages: [] } };
+      }
     }
   } else if (processed.nodeType === "action") {
     const actionType = (processed.config.actionType as string) || "create_lead";

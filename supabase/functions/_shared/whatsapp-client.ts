@@ -434,8 +434,10 @@ export async function sendWhatsAppMessage(payload: StandardizedPayload | any): P
     }
 
     if (!response.ok) {
-      // If HTTP 500 / 502 / 503 / 504 transient error, retry once after 2 seconds
-      if (response.status >= 500) {
+      // If HTTP 500 / 502 / 503 / 504 transient error, retry once after 2 seconds.
+      // Mensagens NÃO: um 502/504 do n8n pode vir depois de o WAHA já ter enviado, e o reenvio
+      // mandava a mensagem em dobro. Quem reenvia mensagem é a fila (queue-worker), que confere antes.
+      if (response.status >= 500 && !action.startsWith("message.")) {
         console.warn(`[whatsapp-client] Provider returned HTTP ${response.status}, retrying once in 2s...`);
         await new Promise((r) => setTimeout(r, 2000));
         try {
@@ -500,7 +502,22 @@ export async function sendWhatsAppMessage(payload: StandardizedPayload | any): P
     const wahaMessageId = normalizedData?.key?.id || null;
     const isMessageAction = action.startsWith("message.");
     const hasId = !!(zaapId || messageId || wahaMessageId);
-    const isSuccess = response.ok;
+    // HTTP 200 sem id e com corpo dizendo que deu erro (o n8n responde 200 mesmo quando o WAHA
+    // recusou): é falha. Antes contava como enviada e a mensagem sumia sem aviso. Sem id e sem sinal
+    // de erro continua "enviada" (alguns fluxos do n8n não devolvem o id; reenviar duplicaria).
+    const bodyText = JSON.stringify(normalizedData || {}).toLowerCase();
+    const bodySaysError = !hasId && (
+      normalizedData?.success === false ||
+      normalizedData?.ok === false ||
+      !!normalizedData?.error ||
+      !!normalizedData?.errors ||
+      String(normalizedData?.status || "").toLowerCase() === "error" ||
+      /"statuscode":\s*(4|5)\d\d/.test(bodyText)
+    );
+    const isSuccess = response.ok && !(isMessageAction && bodySaysError);
+    if (isMessageAction && bodySaysError) {
+      console.error(`[whatsapp-client] ${action}: HTTP ${response.status} mas a resposta indica erro:`, normalizedData);
+    }
 
     return {
       ok: isSuccess,

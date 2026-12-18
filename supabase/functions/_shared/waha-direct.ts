@@ -293,6 +293,11 @@ function phoneFromMe(me: any): string | null {
 
 async function handleStatus(ctx: Ctx, session: string): Promise<Response> {
   const { status, data } = await getSession(ctx, session);
+  if (status === 404) {
+    // A sessão não existe mais no WAHA (apagada no painel, store perdido): é desconexão de verdade.
+    // Antes virava erro, e o cron mantinha a instância "conectada" para sempre com envios falhando.
+    return json({ session_id: session, status: "NOT_FOUND", connected: false, me: null, phone: null });
+  }
   if (status !== 200) {
     // Sem resposta clara do WAHA: erro, para quem chama manter o status atual (ver refresh-instance-status).
     return json({ error: `WAHA respondeu HTTP ${status}`, details: data }, status >= 400 ? status : 502);
