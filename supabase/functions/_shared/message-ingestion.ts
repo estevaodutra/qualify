@@ -615,10 +615,18 @@ export class MessageIngestionService {
       console.log(`[MessageIngestionService] Updating message status for '${targetMessageId}' to '${statusVal}'`);
       const shortId = targetMessageId.split("_").pop() || targetMessageId;
       
+      // Não rebaixa: um "sent" que chega atrasado não apaga o "read" (os tiques chegam fora de ordem).
+      const lowerStatuses: Record<string, string[]> = {
+        sent: ["pending", "failed"],
+        delivered: ["pending", "sent", "failed"],
+        read: ["pending", "sent", "delivered", "failed"],
+        failed: ["pending", "sent"],
+      };
       const { error: updateError } = await this.supabase
         .from("chat_messages")
         .update({ status: statusVal, updated_at: new Date().toISOString() } as any)
-        .or(`message_id.eq.${targetMessageId},zaap_id.eq.${targetMessageId},message_id.ilike.%${shortId}%,zaap_id.ilike.%${shortId}%`);
+        .or(`message_id.eq.${targetMessageId},zaap_id.eq.${targetMessageId},message_id.ilike.%${shortId}%,zaap_id.ilike.%${shortId}%`)
+        .or(`status.is.null,status.in.(${(lowerStatuses[statusVal] || ["pending", "sent", "delivered", "failed"]).join(",")})`);
 
       if (updateError) {
         console.error(`[MessageIngestionService] Error updating chat_messages status:`, updateError);

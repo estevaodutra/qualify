@@ -10,7 +10,7 @@
 
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.49.4";
 import { rejectUnauthorizedWebhook, INBOUND_SECRET_HEADER } from "../_shared/inbound-auth.ts";
-import { translateWahaEvent, type InboundDelivery, type WahaEvent } from "../_shared/waha-inbound.ts";
+import { shortMessageId, translateWahaEvent, type InboundDelivery, type WahaEvent } from "../_shared/waha-inbound.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -56,6 +56,73 @@ async function fillGroupName(supabase: any, delivery: InboundDelivery, cache: Ma
   if (name) raw.group_name = name;
 }
 
+const STATUS_PATHS = new Set(["/messages/sent", "/messages/delivered", "/messages/read", "/messages/failed", "/messages/status"]);
+
+/**
+ * Cópia de uma mensagem que nós mesmos enviamos (message.any com fromMe).
+ *
+ * O chat grava a mensagem como "pending" e sem id do WhatsApp; o id só chega quando a fila
+ * (queue-worker) termina o envio. O WAHA devolve a cópia antes disso, e o gatilho do banco, sem achar
+ * o id, criava uma segunda mensagem. Aqui:
+ *  - se já existe mensagem com esse id no chat: nada a criar;
+ *  - se existe a mensagem pendente sem id (mesmo texto, últimos minutos, mesma instância): grava o id
+ *    do WhatsApp nela e marca como enviada, para os tiques (message.ack) acharem a mensagem;
+ *  - senão (enviada pelo celular): segue o fluxo normal e entra no chat.
+ * Devolve true quando a cópia foi absorvida e não deve ser repassada.
+ */
+async function absorbOwnEcho(
+  supabase: any,
+  instance: { id: string; company_id: string | null },
+  delivery: InboundDelivery,
+): Promise<boolean> {
+  const raw = delivery.body.raw_event as Record<string, any>;
+  if (raw.from_me !== true || STATUS_PATHS.has(delivery.path) || !delivery.path.startsWith("/messages/")) return false;
+  const fullId = String(raw.id || "");
+  if (!fullId || !instance.company_id) return false;
+  const keyId = shortMessageId(fullId) || fullId;
+
+  const { data: existing } = await supabase
+    .from("chat_messages")
+    .select("id, status")
+    .eq("company_id", instance.company_id)
+    .or(`message_id.eq.${fullId},message_id.ilike.%${keyId}%`)
+    .limit(1)
+    .maybeSingle();
+  if (existing?.id) {
+    if (existing.status === "pending") {
+      await supabase.from("chat_messages").update({ status: "sent" }).eq("id", existing.id);
+    }
+    return true;
+  }
+
+  const text = String(raw.body ?? raw.caption ?? "").trim();
+  const since = new Date(Date.now() - 5 * 60 * 1000).toISOString();
+  let query = supabase
+    .from("chat_messages")
+    .select("id, chat_conversations!inner(instance_id)")
+    .eq("company_id", instance.company_id)
+    .eq("sender_type", "operator")
+    .eq("chat_conversations.instance_id", instance.id)
+    .is("message_id", null)
+    .in("status", ["pending", "sent"])
+    .gte("created_at", since);
+  query = text ? query.eq("body", text) : query.neq("message_type", "text");
+
+  const { data: pending, error } = await query.order("created_at", { ascending: true }).limit(1).maybeSingle();
+  if (error) {
+    console.warn("[waha-webhook] Busca da mensagem pendente falhou:", error.message);
+    return false;
+  }
+  if (!pending?.id) return false;
+
+  await supabase
+    .from("chat_messages")
+    .update({ message_id: fullId, status: "sent", updated_at: new Date().toISOString() })
+    .eq("id", pending.id)
+    .is("message_id", null);
+  return true;
+}
+
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response(null, { headers: corsHeaders });
   if (req.method !== "POST") return json({ success: false, error: "method_not_allowed" }, 405);
@@ -77,14 +144,14 @@ Deno.serve(async (req) => {
 
   const results: Array<{ path: string; status: number; body: unknown }> = [];
   let errorMessage: string | null = null;
-  let instance: { id: string; user_id: string | null } | null = null;
+  let instance: { id: string; user_id: string | null; company_id: string | null } | null = null;
 
   try {
     const session = String(evt?.session || "");
     if (session) {
       const { data } = await supabase
         .from("instances")
-        .select("id, user_id")
+        .select("id, user_id, company_id")
         .eq("external_instance_id", session)
         .limit(1)
         .maybeSingle();
@@ -95,6 +162,10 @@ Deno.serve(async (req) => {
     const groupNames = new Map<string, string | null>();
 
     for (const delivery of deliveries) {
+      if (instance && await absorbOwnEcho(supabase, instance, delivery)) {
+        results.push({ path: delivery.path, status: 200, body: { absorbed: "own_echo" } });
+        continue;
+      }
       if (delivery.path === "/polls/vote") await resolvePollOptionIndex(supabase, delivery);
       await fillGroupName(supabase, delivery, groupNames);
 
