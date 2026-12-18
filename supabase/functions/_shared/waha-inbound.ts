@@ -207,7 +207,13 @@ function translateMessage(evt: WahaEvent, receivedAt: string): InboundDelivery[]
       // Sem arquivo (o WAHA não baixou a mídia): registra como texto para a conversa não perder a mensagem.
       const reason = p.media?.error ? ` (${String(p.media.error).slice(0, 80)})` : "";
       type = "text";
-      raw = { ...common, body: caption ? `[${MEDIA_LABEL[kind]}] ${caption}` : `[${MEDIA_LABEL[kind]} recebida${reason}]` };
+      raw = {
+        ...common,
+        body: caption ? `[${MEDIA_LABEL[kind]}] ${caption}` : `[${MEDIA_LABEL[kind]} recebida${reason}]`,
+        // Para o waha-webhook reconhecer a cópia de uma mídia enviada pela Qualify.
+        media_placeholder: true,
+        caption: caption || undefined,
+      };
     }
   } else if (kind === "text") {
     raw = { ...common, body: String(p.body ?? msg.conversation ?? msg.extendedTextMessage?.text ?? "") };
@@ -324,6 +330,7 @@ function translateEdited(evt: WahaEvent, receivedAt: string): InboundDelivery[] 
         original_message_id: String(original),
         body: String(p.body ?? ""),
         message_id: p.id ? String(p.id) : undefined,
+        from_me: parties.fromMe,
         from_phone: parties.from_phone,
         from_lid: parties.from_lid,
         group_id: parties.group_id,

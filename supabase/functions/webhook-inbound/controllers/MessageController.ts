@@ -72,36 +72,44 @@ export async function processMessageEvent(
 
       let pendingInput: any = null;
 
+      // Só sessões de espera desta instância (ou, sem instância gravada, desta empresa): antes uma
+      // resposta podia retomar o fluxo de outra empresa com telefone parecido.
+      const scopeFilter = instance?.id
+        ? `instance_id.eq.${instance.id}${instance?.company_id ? `,and(instance_id.is.null,company_id.eq.${instance.company_id})` : ""}`
+        : null;
+
       // 1. If it's a group, check if there's a waiting user_input session for this group JID
       if (isGroup && chatJid) {
-        const { data: groupInputs } = await supabase
+        let groupQuery = supabase
           .from("workflow_user_inputs")
           .select("*")
           .eq("status", "waiting")
           .eq("group_jid", chatJid)
           .order("created_at", { ascending: false })
           .limit(1);
+        if (scopeFilter) groupQuery = groupQuery.or(scopeFilter);
+        const { data: groupInputs } = await groupQuery;
 
         if (groupInputs && groupInputs.length > 0) {
           pendingInput = groupInputs[0];
         }
       }
 
-      // 2. If not found by group_jid or not a group, search by phone
-      if (!pendingInput && cleanPhone) {
-        const suffix = cleanPhone.slice(-8);
+      // 2. Conversa privada: procura pelo telefone (número inteiro ou variante do 9º dígito).
+      //    Em grupo não: o que alguém escreve no grupo não responde a pergunta feita no privado.
+      if (!pendingInput && cleanPhone && !isGroup) {
+        const variants = new Set<string>([cleanPhone]);
+        if (cleanPhone.startsWith("55") && cleanPhone.length === 13) variants.add(cleanPhone.slice(0, 4) + cleanPhone.slice(5));
+        if (cleanPhone.startsWith("55") && cleanPhone.length === 12) variants.add(cleanPhone.slice(0, 4) + "9" + cleanPhone.slice(4));
         let phoneQuery = supabase
           .from("workflow_user_inputs")
           .select("*")
           .eq("status", "waiting")
+          // Número inteiro (ou variante); os últimos 8 dígitos cobrem telefone gravado sem o 55, já restrito à instância.
+          .or(`phone.in.(${[...variants].join(",")})${cleanPhone.length >= 8 ? `,phone.like.%${cleanPhone.slice(-8)}` : ""}`)
           .order("created_at", { ascending: false })
           .limit(1);
-
-        if (suffix.length >= 8) {
-          phoneQuery = phoneQuery.or(`phone.eq.${cleanPhone},phone.ilike.%${suffix}`);
-        } else {
-          phoneQuery = phoneQuery.eq("phone", cleanPhone);
-        }
+        if (scopeFilter) phoneQuery = phoneQuery.or(scopeFilter);
 
         const { data: phoneInputs } = await phoneQuery;
         if (phoneInputs && phoneInputs.length > 0) {
@@ -423,27 +431,26 @@ export async function processMessageEvent(
 
       // Determine if this is the lead's first message ever
       let isFirstMessage = false;
-      if (!isGroup && cleanPhone) {
+      if (!isGroup && cleanPhone && instance?.company_id) {
         try {
-          const suffix = cleanPhone.slice(-8);
-          const { count, error: countErr } = await supabase
+          // A mensagem atual já foi gravada no chat pelo gatilho de webhook_events: pega a conversa dela
+          // e conta as mensagens do contato. Primeira mensagem = só esta. (A versão anterior consultava
+          // colunas que não existem e nunca disparava.)
+          const { data: currentMsg } = await supabase
             .from("chat_messages")
-            .select("id", { count: "exact", head: true })
-            .eq("sender_type", "contact")
-            .or(`contact_phone.eq.${cleanPhone},contact_phone.ilike.%${suffix}%,chat_jid.ilike.%${cleanPhone}%`);
+            .select("conversation_id")
+            .eq("company_id", instance.company_id)
+            .eq("message_id", context.messageId)
+            .limit(1)
+            .maybeSingle();
 
-          if (!countErr && (count === null || count === undefined || count <= 1)) {
-            isFirstMessage = true;
-          }
-
-          if (!isFirstMessage) {
-            const { data: conv } = await supabase
-              .from("chat_conversations")
-              .select("id, total_messages")
-              .or(`phone.eq.${cleanPhone},contact_phone.eq.${cleanPhone},jid.ilike.%${cleanPhone}%`)
-              .maybeSingle();
-
-            if (conv && (!conv.total_messages || conv.total_messages <= 1)) {
+          if (currentMsg?.conversation_id) {
+            const { count, error: countErr } = await supabase
+              .from("chat_messages")
+              .select("id", { count: "exact", head: true })
+              .eq("conversation_id", currentMsg.conversation_id)
+              .eq("sender_type", "lead");
+            if (!countErr && typeof count === "number" && count <= 1) {
               isFirstMessage = true;
             }
           }

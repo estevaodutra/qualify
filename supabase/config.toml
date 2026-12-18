@@ -42,6 +42,9 @@ verify_jwt = false
 [functions.handle-poll-response]
 verify_jwt = false
 
+[functions.queue-worker]
+verify_jwt = false
+
 [functions.waha-webhook]
 verify_jwt = false
 

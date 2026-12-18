@@ -219,6 +219,18 @@ export function useChat(filters?: AdvancedChatFilters | ChatFilters, activeConve
           if (statusOrClauses.length > 0) {
             query = query.or(statusOrClauses.join(","));
           }
+        }
+
+        // Botão "Não lidas" (unreadMode): antes marcava o filtro como ativo mas não filtrava nada.
+        const unreadMode = (advFilters as AdvancedChatFilters | undefined)?.unreadMode;
+        if (unreadMode === "unread_only") {
+          query = query.gt("unread_count", 0);
+        } else if (unreadMode === "read_only") {
+          query = query.eq("unread_count", 0);
+        }
+
+        if (advFilters?.statuses && advFilters.statuses.length > 0) {
+          // já tratado acima
         } else if (filters?.status && filters.status !== "all") {
           if (filters.status === "unread") {
             query = query.gt("unread_count", 0);
@@ -411,7 +423,8 @@ export function useChat(filters?: AdvancedChatFilters | ChatFilters, activeConve
 
       return (res.data || []).map((item: any) => ({
         ...item,
-        is_archived: item.is_archived ?? false,
+        // undefined = coluna is_archived não existe no banco (só aí vale o arquivo local do navegador)
+        is_archived: "is_archived" in item ? (item.is_archived ?? false) : undefined,
       })) as unknown as ChatConversation[];
     },
     getNextPageParam: (lastPage) => {
@@ -591,7 +604,9 @@ export function useChat(filters?: AdvancedChatFilters | ChatFilters, activeConve
 
     const mapped = rawConversations.map((c) => ({
       ...c,
-      is_archived: c.is_archived || localArchivedSet.has(c.id),
+      // O banco manda; o arquivo local só vale quando a coluna não existe (antes, arquivar neste
+      // navegador escondia a conversa para sempre, mesmo depois de reaberta).
+      is_archived: c.is_archived === undefined ? localArchivedSet.has(c.id) : c.is_archived,
       is_muted: mutedSet.has(c.id),
       is_pinned: pinnedSet.has(c.id),
       is_favorite: favoritesSet.has(c.id),
@@ -1292,7 +1307,10 @@ export function useChat(filters?: AdvancedChatFilters | ChatFilters, activeConve
                     ...conv,
                     last_message_preview: newMsg.is_internal ? `[Nota Interna] ${newMsg.body || '[Mídia]'}` : (newMsg.body || '[Mídia]'),
                     last_message_at: newMsg.created_at,
-                    unread_count: newMsg.sender_type === 'lead' ? conv.unread_count + 1 : conv.unread_count
+                    // Não soma aqui: o banco já soma (handle_chat_message_insert) e a atualização da
+                    // conversa chega pelo realtime; somar nos dois lugares mostrava o número errado.
+                    // Conversa aberta na tela: fica zerada.
+                    unread_count: conv.id === activeConversationIdRef.current ? 0 : conv.unread_count
                   };
                 }
                 return conv;
@@ -1300,6 +1318,17 @@ export function useChat(filters?: AdvancedChatFilters | ChatFilters, activeConve
             });
             return { ...oldData, pages: newPages };
           });
+
+          // Mensagem do contato na conversa que está aberta: já foi vista, zera as não lidas no banco.
+          if (newMsg.sender_type === "lead" && newMsg.conversation_id === activeConversationIdRef.current) {
+            supabase
+              .from("chat_conversations")
+              .update({ unread_count: 0 })
+              .eq("id", newMsg.conversation_id)
+              .then(({ error }) => {
+                if (error) console.warn("[useChat] Falha ao zerar não lidas da conversa aberta:", error.message);
+              });
+          }
         }
       )
       .on(
