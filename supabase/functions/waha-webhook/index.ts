@@ -26,7 +26,7 @@ async function resolvePollOptionIndex(supabase: any, delivery: InboundDelivery):
   const messageId = String(raw.message_id || "");
   const optionText = String(raw.selected_option_text || "").trim().toLowerCase();
   if (!messageId || !optionText) return;
-  const shortId = messageId.includes("_") ? messageId.split("_").pop()! : messageId;
+  const shortId = shortMessageId(messageId) || messageId;
 
   const { data: poll } = await supabase
     .from("poll_messages")
@@ -89,36 +89,78 @@ async function absorbOwnEcho(
     .limit(1)
     .maybeSingle();
   if (existing?.id) {
-    if (existing.status === "pending") {
+    if (existing.status === "pending" || existing.status === "sending") {
       await supabase.from("chat_messages").update({ status: "sent" }).eq("id", existing.id);
     }
     return true;
   }
 
-  const text = String(raw.body ?? raw.caption ?? "").trim();
+  // Texto da cópia: legenda, quando o WAHA não baixou a mídia (o tradutor troca a mídia por texto).
+  const isMediaPlaceholder = raw.media_placeholder === true;
+  const text = String((isMediaPlaceholder ? raw.caption : (raw.body ?? raw.caption)) ?? "").trim();
   const since = new Date(Date.now() - 5 * 60 * 1000).toISOString();
   let query = supabase
     .from("chat_messages")
-    .select("id, chat_conversations!inner(instance_id)")
+    .select("id, conversation_id, chat_conversations!inner(instance_id, contact_phone, lead_id)")
     .eq("company_id", instance.company_id)
     .eq("sender_type", "operator")
+    .eq("is_internal", false)
     .eq("chat_conversations.instance_id", instance.id)
     .is("message_id", null)
-    .in("status", ["pending", "sent"])
+    .in("status", ["pending", "sending", "sent", "failed"])
     .gte("created_at", since);
-  query = text ? query.eq("body", text) : query.neq("message_type", "text");
+  if (isMediaPlaceholder) {
+    query = query.neq("message_type", "text");
+    query = text ? query.eq("body", text) : query.or("body.is.null,body.eq.");
+  } else {
+    query = text ? query.eq("body", text) : query.neq("message_type", "text");
+  }
 
-  const { data: pending, error } = await query.order("created_at", { ascending: true }).limit(1).maybeSingle();
+  const { data: candidates, error } = await query.order("created_at", { ascending: true }).limit(20);
   if (error) {
     console.warn("[waha-webhook] Busca da mensagem pendente falhou:", error.message);
     return false;
   }
-  if (!pending?.id) return false;
+  if (!candidates?.length) return false;
+
+  // Só a mensagem da MESMA conversa: o mesmo texto enviado a dois contatos não pode trocar os ids.
+  const targetGroup = raw.group_id ? String(raw.group_id) : null;
+  const targetPhone = raw.from_phone ? String(raw.from_phone).replace(/\D/g, "") : null;
+  const targetLid = raw.from_lid ? String(raw.from_lid) : null;
+
+  const leadIds = [...new Set(candidates.map((c: any) => c.chat_conversations?.lead_id).filter(Boolean))];
+  const leadPhones = new Map<string, string>();
+  if (leadIds.length > 0) {
+    const { data: leads } = await supabase.from("leads").select("id, phone, lid").in("id", leadIds);
+    for (const l of leads || []) leadPhones.set(l.id, `${l.phone || ""}|${l.lid || ""}`);
+  }
+
+  const samePhone = (a: string, b: string) => {
+    if (!a || !b) return false;
+    if (a === b) return true;
+    // Brasil: com/sem o 9º dígito no mesmo DDD
+    return a.startsWith("55") && b.startsWith("55") && a.slice(0, 4) === b.slice(0, 4) && a.slice(-8) === b.slice(-8);
+  };
+
+  const match = candidates.find((c: any) => {
+    const contact = String(c.chat_conversations?.contact_phone || "");
+    const [leadPhone = "", leadLid = ""] = (leadPhones.get(c.chat_conversations?.lead_id) || "").split("|");
+    if (targetGroup) {
+      const g = targetGroup.split("@")[0].replace(/\D/g, "");
+      return contact.split("@")[0].replace(/\D/g, "") === g || leadPhone.split("@")[0].replace(/\D/g, "") === g;
+    }
+    if (targetLid && (contact === targetLid || leadLid === targetLid || leadLid === targetLid.split("@")[0])) return true;
+    if (targetPhone) {
+      return samePhone(contact.split("@")[0].replace(/\D/g, ""), targetPhone) || samePhone(leadPhone.replace(/\D/g, ""), targetPhone);
+    }
+    return false;
+  });
+  if (!match?.id) return false;
 
   await supabase
     .from("chat_messages")
-    .update({ message_id: fullId, status: "sent", updated_at: new Date().toISOString() })
-    .eq("id", pending.id)
+    .update({ message_id: fullId, status: "sent", error_message: null, updated_at: new Date().toISOString() })
+    .eq("id", match.id)
     .is("message_id", null);
   return true;
 }

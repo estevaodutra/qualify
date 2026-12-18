@@ -68,7 +68,8 @@ export class MessageIngestionService {
         query = query.eq("external_instance_id", externalInstanceId);
       }
 
-      const { data: instance, error: instanceError } = await query.maybeSingle();
+      // limit(1): com id de sessão repetido em duas instâncias, maybeSingle() sozinho dava erro e a mensagem se perdia.
+      const { data: instance, error: instanceError } = await query.limit(1).maybeSingle();
 
       if (instanceError) {
         console.error("[MessageIngestionService] Database error checking instance:", instanceError);
@@ -502,12 +503,13 @@ export class MessageIngestionService {
       console.log(`[MessageIngestionService] Associating reaction '${reaction}' with target message '${targetMessageId}'`);
       
       // Atualiza mensagem alvo em chat_messages
-      const shortId = targetMessageId.split("_").pop() || targetMessageId;
+      const shortId = waMessageKey(targetMessageId);
       await this.supabase
         .from("chat_messages")
         .update({ 
           reaction: reaction || null,
         } as any)
+        .eq("company_id", instance.company_id)
         .or(`message_id.eq.${targetMessageId},zaap_id.eq.${targetMessageId},message_id.ilike.%${shortId}%,zaap_id.ilike.%${shortId}%`);
 
       await this.supabase
@@ -532,7 +534,7 @@ export class MessageIngestionService {
     try {
       console.log(`[MessageIngestionService] Updating edited message '${originalMessageId}'`);
       
-      const shortId = originalMessageId.split("_").pop() || originalMessageId;
+      const shortId = waMessageKey(originalMessageId);
       await this.supabase
         .from("chat_messages")
         .update({ 
@@ -540,6 +542,7 @@ export class MessageIngestionService {
           is_edited: true,
           updated_at: new Date().toISOString()
         } as any)
+        .eq("company_id", instance.company_id)
         .or(`message_id.eq.${originalMessageId},zaap_id.eq.${originalMessageId},message_id.ilike.%${shortId}%,zaap_id.ilike.%${shortId}%`);
 
       await this.supabase
@@ -563,7 +566,7 @@ export class MessageIngestionService {
     try {
       console.log(`[MessageIngestionService] Marking revoked message '${revokedMessageId}'`);
       
-      const shortId = revokedMessageId.split("_").pop() || revokedMessageId;
+      const shortId = waMessageKey(revokedMessageId);
       await this.supabase
         .from("chat_messages")
         .update({ 
@@ -571,6 +574,7 @@ export class MessageIngestionService {
           body: "[Mensagem apagada]",
           updated_at: new Date().toISOString()
         } as any)
+        .eq("company_id", instance.company_id)
         .or(`message_id.eq.${revokedMessageId},zaap_id.eq.${revokedMessageId},message_id.ilike.%${shortId}%,zaap_id.ilike.%${shortId}%`);
 
       await this.supabase
@@ -613,7 +617,7 @@ export class MessageIngestionService {
 
     try {
       console.log(`[MessageIngestionService] Updating message status for '${targetMessageId}' to '${statusVal}'`);
-      const shortId = targetMessageId.split("_").pop() || targetMessageId;
+      const shortId = waMessageKey(targetMessageId);
       
       // Não rebaixa: um "sent" que chega atrasado não apaga o "read" (os tiques chegam fora de ordem).
       const lowerStatuses: Record<string, string[]> = {
@@ -625,6 +629,7 @@ export class MessageIngestionService {
       const { error: updateError } = await this.supabase
         .from("chat_messages")
         .update({ status: statusVal, updated_at: new Date().toISOString() } as any)
+        .eq("company_id", instance.company_id)
         .or(`message_id.eq.${targetMessageId},zaap_id.eq.${targetMessageId},message_id.ilike.%${shortId}%,zaap_id.ilike.%${shortId}%`)
         .or(`status.is.null,status.in.(${(lowerStatuses[statusVal] || ["pending", "sent", "delivered", "failed"]).join(",")})`);
 
@@ -667,4 +672,12 @@ export class MessageIngestionService {
       console.error("[MessageIngestionService] Failed to write api_logs:", err);
     }
   }
+}
+
+/** Id curto da mensagem do WhatsApp: "false_<grupo>@g.us_<KEY>_<participante>" -> "<KEY>". */
+function waMessageKey(id: string): string {
+  const s = String(id || "");
+  const parts = s.split("_");
+  if (parts.length >= 3 && (parts[0] === "true" || parts[0] === "false") && parts[2]) return parts[2];
+  return s;
 }

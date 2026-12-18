@@ -36,7 +36,9 @@ Deno.serve(async (req) => {
     }
 
     // 2. Parse request body
-    const { conversationId, body, mediaUrl, mediaType, isInternal = false } = await req.json();
+    const { conversationId, body: rawBody, mediaUrl, mediaType, isInternal = false } = await req.json();
+    // Sem espaços nas pontas: a cópia que o WhatsApp devolve chega assim e é comparada com este texto.
+    const body = typeof rawBody === "string" ? rawBody.trim() : rawBody;
 
     if (!conversationId) {
       return new Response(
@@ -50,7 +52,7 @@ Deno.serve(async (req) => {
     // 3. Fetch conversation and check permissions (company membership)
     const { data: conv, error: convErr } = await adminClient
       .from("chat_conversations")
-      .select("id, company_id, lead_id, instance_id")
+      .select("id, company_id, lead_id, instance_id, contact_phone")
       .eq("id", conversationId)
       .single();
 
@@ -94,6 +96,7 @@ Deno.serve(async (req) => {
       const { data: noteMsg, error: noteErr } = await adminClient
         .from("chat_messages")
         .insert({
+          company_id: conv.company_id,
           conversation_id: conversationId,
           sender_type: "operator",
           sender_id: user.id,
@@ -182,7 +185,9 @@ Deno.serve(async (req) => {
         targetPhone = conv.contact_phone;
       }
 
-      if (targetPhone) {
+      if (targetPhone && targetPhone.endsWith("@lid")) {
+        // Contato conhecido só pelo LID: o WhatsApp entrega pelo endereço @lid (os dígitos do LID não são telefone).
+      } else if (targetPhone) {
         // Mensagem normal individual: apenas dígitos limpos, NUNCA @c.us nem prefixo @
         targetPhone = targetPhone.replace("@s.whatsapp.net", "").replace("@c.us", "").replace("-group", "").replace("@g.us", "").replace(/\D/g, "");
       }
@@ -195,31 +200,9 @@ Deno.serve(async (req) => {
       );
     }
 
-    // 5. Insert message into global queue with HIGH priority (100)
-    const { data: queueItem, error: queueErr } = await adminClient
-      .from("message_queue")
-      .insert({
-        company_id: conv.company_id,
-        instance_id: conv.instance_id,
-        phone: targetPhone,
-        message_type: mediaUrl ? (mediaType || "image") : "text",
-        body,
-        media_url: mediaUrl || null,
-        media_type: mediaType || null,
-        source_type: "chat",
-        conversation_id: conversationId,
-        lead_id: targetLeadId,
-        priority: 100, // Chat priority
-        status: "pending",
-      })
-      .select("id")
-      .single();
-
-    if (queueErr || !queueItem) {
-      throw new Error(`Failed to queue message: ${queueErr?.message}`);
-    }
-
-    // 6. Record outbound message in DB immediately (Optimistic UI)
+    // 5. Primeiro a mensagem do chat (pendente), depois o item da fila apontando para ela: a fila
+    //    atualiza exatamente esta mensagem (chat_message_id) e um erro aqui não deixa item órfão na
+    //    fila sendo enviado sem aparecer no chat.
     const { data: outboundMsg, error: outErr } = await adminClient
       .from("chat_messages")
       .insert({
@@ -232,33 +215,58 @@ Deno.serve(async (req) => {
         media_url: mediaUrl || null,
         media_type: mediaType || null,
         is_internal: false,
-        status: "pending", // Now actually pending queue processing
+        status: "pending",
       })
       .select()
       .single();
 
-    if (outErr) {
-      throw new Error(`Failed to persist pending message to database: ${outErr.message}`);
+    if (outErr || !outboundMsg) {
+      throw new Error(`Failed to persist pending message to database: ${outErr?.message}`);
     }
 
-    // 7. Update conversation preview
-    await adminClient
-      .from("chat_conversations")
-      .update({
-        last_message_preview: body || "[Mídia]",
-        last_message_at: outboundMsg.created_at,
-        updated_at: outboundMsg.created_at,
+    const { data: queueItem, error: queueErr } = await adminClient
+      .from("message_queue")
+      .insert({
+        company_id: conv.company_id,
+        instance_id: conv.instance_id,
+        phone: targetPhone,
+        message_type: mediaUrl ? (mediaType || "image") : "text",
+        body,
+        media_url: mediaUrl || null,
+        media_type: mediaType || null,
+        source_type: "chat",
+        conversation_id: conversationId,
+        chat_message_id: outboundMsg.id,
+        lead_id: targetLeadId,
+        priority: 100, // Chat priority
+        status: "pending",
       })
-      .eq("id", conversationId);
+      .select("id")
+      .single();
 
-    // 8. Trigger worker immediately (Fire and forget) to bypass Cron delay
+    if (queueErr || !queueItem) {
+      await adminClient
+        .from("chat_messages")
+        .update({ status: "failed", error_message: `Não entrou na fila de envio: ${queueErr?.message || "erro desconhecido"}` })
+        .eq("id", outboundMsg.id);
+      throw new Error(`Failed to queue message: ${queueErr?.message}`);
+    }
+
+    // 6. Chama o worker na hora (o agendamento de 1 minuto cobre falhas e novas tentativas).
     const workerUrl = `${Deno.env.get("SUPABASE_URL")}/functions/v1/queue-worker`;
-    fetch(workerUrl, { method: "POST" }).catch(err => console.error("Failed to trigger worker:", err));
+    const workerCall = fetch(workerUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${supabaseServiceKey}` },
+      body: "{}",
+    }).catch(err => console.error("Failed to trigger worker:", err));
+    // Mantém a função viva até o worker ser chamado (sem isso a chamada pode ser cortada).
+    (globalThis as any).EdgeRuntime?.waitUntil?.(workerCall);
 
     return new Response(
       JSON.stringify({ success: true, message: outboundMsg }),
       { headers: { ...corsHeaders, "Content-Type": "application/json" } }
     );
+
 
   } catch (error: any) {
     console.error("Error sending message:", error);

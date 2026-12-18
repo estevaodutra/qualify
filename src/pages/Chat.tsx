@@ -149,7 +149,8 @@ export default function Chat() {
 
   // Mark as read when conversation is opened
   useEffect(() => {
-    if (selectedConvId) {
+    // "copilot-ia" não é conversa do banco (gerava update inválido)
+    if (selectedConvId && selectedConvId !== "copilot-ia") {
       markAsRead(selectedConvId).catch(console.error);
     }
   }, [selectedConvId, markAsRead]);
@@ -289,6 +290,20 @@ export default function Chat() {
     return Array.from(map.values());
   }, [leadConversations, leadDbConversations]);
 
+  // A lista junta as conversas do mesmo contato em conexões diferentes numa linha só e soma as não
+  // lidas; abrir a linha precisa zerar todas, não só a principal.
+  const otherUnreadLeadConvIds = useMemo(
+    () => allLeadConversations
+      .filter((c) => c.id !== selectedConvId && (c.unread_count || 0) > 0)
+      .map((c) => c.id)
+      .join(","),
+    [allLeadConversations, selectedConvId],
+  );
+  useEffect(() => {
+    if (!selectedConvId || selectedConvId === "copilot-ia" || !otherUnreadLeadConvIds) return;
+    otherUnreadLeadConvIds.split(",").forEach((id) => markAsRead(id).catch(console.error));
+  }, [selectedConvId, otherUnreadLeadConvIds, markAsRead]);
+
   // Handle switching instance connection (canal)
   const handleSwitchInstance = async (val: string) => {
     if (!selectedConv) return;
@@ -406,6 +421,8 @@ export default function Chat() {
   // Send message coordinator
   const handleSendMessage = async (text: string, isInternal: boolean, mediaUrl?: string, mediaType?: string) => {
     if (!selectedConvId) return;
+    // Conversa que vai receber o envio (pode mudar abaixo, se a atual não tiver conexão).
+    let targetConvId = selectedConvId;
     
     if (selectedConv && !selectedConv.operator_id) {
       const { data: { user } } = await supabase.auth.getUser();
@@ -419,7 +436,9 @@ export default function Chat() {
       if (connectedInst) {
         const existingForInst = allLeadConversations.find(c => c.instance_id === connectedInst.id);
         if (existingForInst) {
+          // Antes trocava a tela mas mandava para a conversa antiga, sem conexão (erro 400).
           handleSelectConv(existingForInst.id);
+          targetConvId = existingForInst.id;
         } else {
           await updateConversationInstance({ conversationId: selectedConvId, instanceId: connectedInst.id });
         }
@@ -430,7 +449,7 @@ export default function Chat() {
     }
 
     return sendMessage({
-      conversationId: selectedConvId,
+      conversationId: targetConvId,
       body: text,
       mediaUrl,
       mediaType,

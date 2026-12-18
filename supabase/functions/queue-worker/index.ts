@@ -32,7 +32,36 @@ Deno.serve(async (req) => {
     const results = [];
 
     for (const item of queueItems) {
+      // Mensagem do chat ligada a este item (chat-send-message grava chat_message_id).
+      let chatMessageId: string | null = null;
+      if (item.source_type === 'chat') {
+        const { data: queueRow } = await adminClient
+          .from("message_queue")
+          .select("chat_message_id")
+          .eq("id", item.queue_id)
+          .maybeSingle();
+        chatMessageId = queueRow?.chat_message_id || null;
+      }
+
       try {
+        // Nova tentativa de algo que já chegou ao WhatsApp (a cópia devolvida pelo WAHA já gravou o
+        // id na mensagem): não reenvia, só fecha o item.
+        if (chatMessageId && item.attempts > 0) {
+          const { data: chatMsg } = await adminClient
+            .from("chat_messages")
+            .select("message_id")
+            .eq("id", chatMessageId)
+            .maybeSingle();
+          if (chatMsg?.message_id) {
+            await adminClient
+              .from("message_queue")
+              .update({ status: 'sent', processed_at: new Date().toISOString() })
+              .eq("id", item.queue_id);
+            results.push({ id: item.queue_id, status: 'sent', note: 'already_delivered' });
+            continue;
+          }
+        }
+
         // Fetch instance details
         const { data: inst, error: instErr } = await adminClient
           .from("instances")
@@ -95,56 +124,38 @@ Deno.serve(async (req) => {
           throw new Error(`Provider Error: ${JSON.stringify(waResult.details || waResult)}`);
         }
 
-        // Atualizar o registro pendente na tabela chat_messages se for do chat
+        // Atualiza a mensagem do chat ligada a este item.
         const sentId = waResult.messageId || waResult.zaapId || null;
-        // Com o recebimento direto do WAHA, a cópia da mensagem enviada costuma chegar antes desta
-        // linha e já gravar o id na mensagem pendente (ver waha-webhook). Nesse caso não há o que
-        // atualizar; sem esta checagem, outra mensagem pendente com o mesmo texto levaria este id.
-        let alreadyLinked = false;
-        if (item.source_type === 'chat' && item.conversation_id && sentId) {
-          const keyId = String(sentId).split("_").length >= 3 ? String(sentId).split("_")[2] : String(sentId);
-          const { data: linked } = await adminClient
+        if (item.source_type === 'chat' && chatMessageId) {
+          // Se a cópia do WhatsApp já gravou o id, mantém o dela; senão grava o id da resposta do envio.
+          const { data: current } = await adminClient
+            .from("chat_messages")
+            .select("message_id, status")
+            .eq("id", chatMessageId)
+            .maybeSingle();
+          const updates: Record<string, unknown> = {};
+          if (!current?.message_id && sentId) updates.message_id = sentId;
+          if (!current?.status || ['pending', 'sending', 'failed'].includes(current.status)) updates.status = 'sent';
+          if (Object.keys(updates).length > 0) {
+            await adminClient.from("chat_messages").update(updates).eq("id", chatMessageId);
+          }
+        } else if (item.source_type === 'chat' && item.conversation_id) {
+          // Itens antigos, de antes da coluna chat_message_id: casa pelo texto, só mensagem sem id.
+          const { data: pendingMsgs } = await adminClient
             .from("chat_messages")
             .select("id")
             .eq("conversation_id", item.conversation_id)
-            .or(`message_id.eq.${sentId},message_id.ilike.%${keyId}%`)
-            .limit(1)
-            .maybeSingle();
-          alreadyLinked = !!linked?.id;
-        }
-
-        if (item.source_type === 'chat' && item.conversation_id && !alreadyLinked) {
-            // Find the pending message to update
-            const { data: pendingMsgs } = await adminClient
+            .eq("status", "pending")
+            .eq("body", item.body || "")
+            .is("message_id", null)
+            .order("created_at", { ascending: true })
+            .limit(1);
+          if (pendingMsgs && pendingMsgs.length > 0) {
+            await adminClient
               .from("chat_messages")
-              .select("id")
-              .eq("conversation_id", item.conversation_id)
-              .eq("status", "pending")
-              .eq("body", item.body || "")
-              .is("message_id", null)
-              .order("created_at", { ascending: true })
-              .limit(1);
-
-            if (pendingMsgs && pendingMsgs.length > 0) {
-              const pendingId = pendingMsgs[0].id;
-              await adminClient
-                .from("chat_messages")
-                .update({
-                    status: "sent",
-                    message_id: sentId,
-                })
-                .eq("id", pendingId);
-                
-              // Atualizar o preview da conversa
-              await adminClient
-                .from("chat_conversations")
-                .update({
-                    last_message_preview: item.body || "[Mídia]",
-                    last_message_at: new Date().toISOString(),
-                    updated_at: new Date().toISOString(),
-                })
-                .eq("id", item.conversation_id);
-            }
+              .update({ status: "sent", message_id: sentId })
+              .eq("id", pendingMsgs[0].id);
+          }
         }
 
         // Atualizar status na fila
@@ -176,24 +187,16 @@ Deno.serve(async (req) => {
           })
           .eq("id", item.queue_id);
 
-        if (item.source_type === 'chat' && item.conversation_id && newStatus === 'failed') {
-          const { data: pendingMsgs } = await adminClient
+        if (item.source_type === 'chat' && chatMessageId) {
+          // Mostra no chat: falha definitiva em vermelho; nas tentativas intermediárias, o erro fica
+          // registrado e a mensagem continua pendente (nova tentativa em 1 minuto).
+          await adminClient
             .from("chat_messages")
-            .select("id")
-            .eq("conversation_id", item.conversation_id)
-            .eq("status", "pending")
-            .order("created_at", { ascending: true })
-            .limit(1);
-
-          if (pendingMsgs && pendingMsgs.length > 0) {
-            await adminClient
-              .from("chat_messages")
-              .update({
-                status: "failed",
-                error_message: err.message || "Falha no envio da mensagem",
-              })
-              .eq("id", pendingMsgs[0].id);
-          }
+            .update(newStatus === 'failed'
+              ? { status: "failed", error_message: err.message || "Falha no envio da mensagem" }
+              : { error_message: `Tentativa ${newAttempts} de ${item.max_attempts} falhou: ${err.message || "erro"}. Tentando de novo.` })
+            .eq("id", chatMessageId)
+            .is("message_id", null);
         }
 
         results.push({ id: item.queue_id, status: newStatus, error: err.message });
