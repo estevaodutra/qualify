@@ -35,7 +35,7 @@ Deno.serve(async (req) => {
     // Fetch all instances that have external credentials
     let query = supabase
       .from("instances")
-      .select("id, name, phone, status, provider, external_instance_id, external_instance_token, user_id")
+      .select("id, name, phone, status, provider, external_instance_id, external_instance_token, user_id, payment_status, expiration_date")
       .not("external_instance_id", "is", null);
 
     if (instanceIdsToRefresh.length > 0) {
@@ -80,7 +80,7 @@ Deno.serve(async (req) => {
           id: inst.external_instance_id,
           status: providerStatus.status ?? inst.status,
           paymentStatus: providerStatus.paymentStatus || "ACTIVE",
-          due: providerStatus.due || new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString(),
+          due: providerStatus.due || null, // sem vencimento falso "hoje + 30 dias" a cada 5 min
           returnedId: providerStatus.returnedId,
           returnedToken: providerStatus.returnedToken,
           phone: providerStatus.phone || null,
@@ -119,10 +119,12 @@ Deno.serve(async (req) => {
         updates.status = newStatus;
         updates.status_source = source;
       }
-      if (result.paymentStatus) {
+      // Só grava o que mudou: antes regravava pagamento/vencimento de todas as instâncias a cada
+      // rodada, gerando um UPDATE (e recarga da tela de Instâncias) a cada 5 minutos.
+      if (result.paymentStatus && result.paymentStatus !== (instance as any).payment_status) {
         updates.payment_status = result.paymentStatus;
       }
-      if (result.due) {
+      if (result.due && (!(instance as any).expiration_date || new Date(result.due).getTime() !== new Date((instance as any).expiration_date).getTime())) {
         updates.expiration_date = new Date(result.due).toISOString();
       }
       const effectivePhone = result.phone || instance.phone;

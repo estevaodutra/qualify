@@ -377,6 +377,12 @@ export default function AdminInstances() {
     if (!deletingInstance) return;
     setIsDeleting(true);
     try {
+      // Encerra a sessão no WAHA antes de apagar a linha (senão ela continua rodando sem dono).
+      try {
+        await supabase.functions.invoke("connect-instance", { body: { instanceId: deletingInstance.id, method: "disconnect" } });
+      } catch (err) {
+        console.warn("Não foi possível encerrar a sessão antes de excluir:", err);
+      }
       const { error } = await (supabase as any).from("instances").delete().eq("id", deletingInstance.id);
       if (error) throw error;
       toast({ title: "Instância excluída com sucesso!" });

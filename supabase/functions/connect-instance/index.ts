@@ -51,7 +51,7 @@ Deno.serve(async (req) => {
     const adminClient = createClient(supabaseUrl, supabaseServiceKey);
     const { data: instance, error: instanceError } = await adminClient
       .from("instances")
-      .select("id, name, phone, provider, status, user_id, external_instance_id, external_instance_token")
+      .select("id, name, phone, provider, status, user_id, external_instance_id, external_instance_token, company_id")
       .eq("id", instanceId)
       .single();
 
@@ -70,6 +70,8 @@ Deno.serve(async (req) => {
         .select("id")
         .eq("user_id", user.id)
         .eq("is_active", true)
+        // Membro da empresa DONA da instância (antes valia ser membro de qualquer empresa).
+        .eq("company_id", (instance as any).company_id ?? "00000000-0000-0000-0000-000000000000")
         .limit(1);
 
       if (membership && membership.length > 0) {
@@ -177,6 +179,30 @@ Deno.serve(async (req) => {
         JSON.stringify({ error: "WAHA request failed", details: data || responseText }),
         { status: providerResponse.status, headers: { ...corsHeaders, "Content-Type": "application/json" } }
       );
+    }
+
+    // Grava o vínculo com a sessão aqui mesmo (antes só a tela gravava: se a aba fechasse no meio, a
+    // instância ficava "aguardando conexão" para sempre e os eventos da sessão eram descartados).
+    try {
+      const norm = Array.isArray(data) ? (data[0] || {}) : (data || {});
+      const instData = norm.instance || norm;
+      const newId = instData?.id || norm.id_instance || norm.instance_id || norm.session_id || null;
+      const newToken = instData?.token || norm.token_instance || norm.instance_token || null;
+      const stateStr = String(norm.status || norm.state || "").toUpperCase();
+      const alreadyConnected = norm.connected === true || stateStr === "WORKING" || stateStr === "CONNECTED";
+      const updates: Record<string, unknown> = {};
+      if (typeof newId === "string" && newId && newId !== instance.external_instance_id) updates.external_instance_id = newId;
+      if (typeof newToken === "string" && newToken && newToken !== instance.external_instance_token) updates.external_instance_token = newToken;
+      if (alreadyConnected && instance.status !== "connected") {
+        updates.status = "connected";
+        updates.status_source = statusSource("connect-instance");
+      }
+      if (Object.keys(updates).length > 0) {
+        const { error: linkErr } = await adminClient.from("instances").update(updates).eq("id", instanceId);
+        if (linkErr) console.warn("[connect-instance] Falha ao gravar o vínculo da sessão:", linkErr.message);
+      }
+    } catch (linkErr: any) {
+      console.warn("[connect-instance] Falha ao ler o vínculo da sessão:", linkErr?.message || linkErr);
     }
 
     return new Response(

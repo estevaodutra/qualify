@@ -51,7 +51,7 @@ Deno.serve(async (req) => {
     const adminClient = createClient(supabaseUrl, supabaseServiceKey);
     const { data: instance, error: instanceError } = await adminClient
       .from("instances")
-      .select("external_instance_id, external_instance_token, user_id")
+      .select("external_instance_id, external_instance_token, user_id, company_id")
       .eq("id", instanceId)
       .single();
 
@@ -71,6 +71,8 @@ Deno.serve(async (req) => {
         .select("id")
         .eq("user_id", user.id)
         .eq("is_active", true)
+        // Membro da empresa DONA da instância (antes valia ser membro de qualquer empresa).
+        .eq("company_id", (instance as any).company_id ?? "00000000-0000-0000-0000-000000000000")
         .limit(1);
 
       if (membership && membership.length > 0) {

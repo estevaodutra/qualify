@@ -10,7 +10,12 @@
 // o status atual é mantido e o vínculo nunca é apagado. Antes, qualquer resposta que não dissesse
 // "conectado" derrubava a instância e apagava o id da sessão, mesmo com o WhatsApp funcionando.
 
-const TERMINAL_STATES = new Set(["STOPPED", "FAILED", "DISCONNECTED", "UNPAIRED", "LOGOUT", "LOGGED_OUT"]);
+const TERMINAL_STATES = new Set(["STOPPED", "FAILED", "DISCONNECTED", "UNPAIRED", "LOGOUT", "LOGGED_OUT", "NOT_FOUND"]);
+// Só estes apagam o vínculo: logout explícito ou sessão que não existe mais no WAHA. STOPPED/FAILED
+// acontecem também num reinício rápido (ex.: ajuste de webhooks) e chegam fora de ordem; apagar o
+// vínculo ali fazia a instância perder as mensagens recebidas e pedir QR de novo. A reconexão já
+// inicia/reinicia uma sessão parada e cria uma nova se ela não existir.
+const UNLINK_STATES = new Set(["LOGOUT", "LOGGED_OUT", "NOT_FOUND"]);
 const CONNECTED_STATES = new Set(["WORKING", "CONNECTED", "CONNECTED_TO_WHATSAPP", "OPEN"]);
 const WAITING_STATES = new Set(["SCAN_QR_CODE", "WAITING_FOR_QR", "WAITING CONNECTION", "WAITINGCONNECTION", "QR"]);
 const TRANSIENT_STATES = new Set(["STARTING", "INITIALIZING", "CONNECTING", "RESUMING", "PAIRING", "SYNCING"]);
@@ -48,7 +53,7 @@ export function statusFromProviderState(state: unknown): InstanceStatus | null {
  * pelo WAHA. O status anterior não basta (uma resposta mal interpretada apagaria uma sessão viva).
  */
 export function shouldUnlinkSession(_previousStatus: string | null | undefined, providerState?: unknown): boolean {
-  return isTerminalSessionState(providerState);
+  return UNLINK_STATES.has(normalizeState(providerState));
 }
 
 /**
