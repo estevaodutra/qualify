@@ -256,10 +256,10 @@ Deno.serve(async (req) => {
       let errors = 0;
       for (const lead of (leads || []) as ExecutionLead[]) {
         try {
-          // Reset to pending before re-executing
+          // Marca como "processing" (e não "pending") para o cron não pegar o mesmo lead ao mesmo tempo.
           await supabase
             .from("group_execution_leads")
-            .update({ status: "pending", executed_at: null, error_message: null })
+            .update({ status: "processing", executed_at: null, error_message: null })
             .eq("id", lead.id);
 
           await executeAction(supabaseUrl, supabaseKey, supabase, list as ExecutionList, lead);
@@ -352,6 +352,15 @@ Deno.serve(async (req) => {
 
       if (leads && leads.length > 0) {
         for (const lead of leads as ExecutionLead[]) {
+          // Reserva atômica: duas rodadas simultâneas (cron + botão "executar") não executam a mesma
+          // ação duas vezes para o mesmo lead.
+          const { data: claimed } = await supabase
+            .from("group_execution_leads")
+            .update({ status: "processing" })
+            .eq("id", lead.id)
+            .eq("status", "pending")
+            .select("id");
+          if (!claimed || claimed.length === 0) continue;
           try {
             await executeAction(supabaseUrl, supabaseKey, supabase, list, lead);
             await supabase
