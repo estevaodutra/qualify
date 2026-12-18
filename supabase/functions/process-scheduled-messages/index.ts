@@ -1767,6 +1767,18 @@ Deno.serve(async (req) => {
     // =========================================================================
     let broadcastLeadsProcessed = 0;
     try {
+      // Destinatário preso em "processing" (a rodada caiu no meio): vira falha com o motivo, em vez
+      // de ficar preso para sempre e segurar a campanha. Não reenvia: o fluxo pode ter começado.
+      await supabase
+        .from("broadcast_recipients")
+        .update({
+          status: "failed",
+          error_message: "Envio interrompido no meio; confira se o fluxo começou antes de reenviar.",
+          updated_at: new Date().toISOString(),
+        })
+        .eq("status", "processing")
+        .lt("updated_at", new Date(Date.now() - 15 * 60 * 1000).toISOString());
+
       const { data: runningCampaigns } = await supabase
         .from("broadcast_campaigns")
         .select("*")
@@ -1803,11 +1815,15 @@ Deno.serve(async (req) => {
             const recipient = dueRecipients[0];
             console.log(`[Scheduler] 🚀 Disparando lead ${recipient.lead_id} para broadcast ${camp.name} (${camp.id})`);
 
-            // Marca como processing
-            await supabase
+            // Reserva atômica: só dispara quem conseguir trocar pending -> processing (duas rodadas
+            // do agendador ao mesmo tempo disparavam para o mesmo lead).
+            const { data: claimedRecipient } = await supabase
               .from("broadcast_recipients")
               .update({ status: "processing", updated_at: nowIso })
-              .eq("id", recipient.id);
+              .eq("id", recipient.id)
+              .eq("status", "pending")
+              .select("id");
+            if (!claimedRecipient || claimedRecipient.length === 0) continue;
 
             let isSuccess = false;
             let errorMessage = null;
@@ -1863,14 +1879,15 @@ Deno.serve(async (req) => {
 
             const isNowCompleted = (currentPending ?? 0) === 0;
 
+            // Só mexe no status para concluir. Antes gravava "running" a cada envio e desfazia a
+            // pausa que o usuário tinha acabado de dar na campanha.
             await supabase
               .from("broadcast_campaigns")
               .update({
                 sent_count: newSent,
                 failed_count: newFailed,
                 pending_count: currentPending ?? 0,
-                status: isNowCompleted ? "completed" : "running",
-                completed_at: isNowCompleted ? dispatchedIso : null,
+                ...(isNowCompleted ? { status: "completed", completed_at: dispatchedIso } : {}),
                 updated_at: dispatchedIso,
               })
               .eq("id", camp.id);

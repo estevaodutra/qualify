@@ -42,3 +42,67 @@ EXCEPTION
   WHEN OTHERS THEN
     RAISE NOTICE 'pg_cron/pg_net indisponível neste ambiente: %', SQLERRM;
 END $$;
+
+-- 3) Rotinas que existiam mas nada chamava:
+--    - scheduling-reminders (lembretes de agendamento 1 dia / 1 h / 15 min antes) a cada 5 min;
+--    - prospecting-queue-processor (fila de prospecção de campanhas em "disparando") a cada minuto.
+--    Só agenda se nenhum job existente já chama a função (evita rodar em dobro caso tenha sido
+--    agendada à mão no banco).
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM cron.job WHERE command ILIKE '%/functions/v1/scheduling-reminders%' AND jobname <> 'scheduling-reminders') THEN
+    PERFORM cron.unschedule('scheduling-reminders') WHERE EXISTS (SELECT 1 FROM cron.job WHERE jobname = 'scheduling-reminders');
+    PERFORM cron.schedule(
+      'scheduling-reminders',
+      '*/5 * * * *',
+      $cron$
+        SELECT net.http_post(
+          url     := 'https://qualify-supabase.d2x.site/functions/v1/scheduling-reminders',
+          headers := jsonb_build_object('Content-Type', 'application/json'),
+          body    := '{}'::jsonb
+        );
+      $cron$
+    );
+  END IF;
+
+  IF NOT EXISTS (SELECT 1 FROM cron.job WHERE command ILIKE '%/functions/v1/prospecting-queue-processor%' AND jobname <> 'prospecting-queue-processor') THEN
+    PERFORM cron.unschedule('prospecting-queue-processor') WHERE EXISTS (SELECT 1 FROM cron.job WHERE jobname = 'prospecting-queue-processor');
+    PERFORM cron.schedule(
+      'prospecting-queue-processor',
+      '* * * * *',
+      $cron$
+        SELECT net.http_post(
+          url     := 'https://qualify-supabase.d2x.site/functions/v1/prospecting-queue-processor',
+          headers := jsonb_build_object('Content-Type', 'application/json'),
+          body    := '{}'::jsonb
+        );
+      $cron$
+    );
+  END IF;
+EXCEPTION
+  WHEN OTHERS THEN
+    RAISE NOTICE 'pg_cron/pg_net indisponível neste ambiente: %', SQLERRM;
+END $$;
+
+-- 4) Listas de execução de grupo com horário marcado ou "ao fim da janela": nada chamava o
+--    processador fora dos botões da tela, então essas listas nunca rodavam sozinhas.
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM cron.job WHERE command ILIKE '%/functions/v1/group-execution-processor%' AND jobname <> 'group-execution-processor') THEN
+    PERFORM cron.unschedule('group-execution-processor') WHERE EXISTS (SELECT 1 FROM cron.job WHERE jobname = 'group-execution-processor');
+    PERFORM cron.schedule(
+      'group-execution-processor',
+      '* * * * *',
+      $cron$
+        SELECT net.http_post(
+          url     := 'https://qualify-supabase.d2x.site/functions/v1/group-execution-processor',
+          headers := jsonb_build_object('Content-Type', 'application/json'),
+          body    := '{}'::jsonb
+        );
+      $cron$
+    );
+  END IF;
+EXCEPTION
+  WHEN OTHERS THEN
+    RAISE NOTICE 'pg_cron/pg_net indisponível neste ambiente: %', SQLERRM;
+END $$;

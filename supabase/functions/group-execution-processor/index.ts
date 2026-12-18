@@ -110,17 +110,19 @@ function calculateNextWindow(list: ExecutionList): { nextStart: string; nextEnd:
   const endH = parseInt(endParts[0]);
   const endM = parseInt(endParts[1] || "0");
 
-  // Start from tomorrow
-  const tomorrow = new Date(now);
-  tomorrow.setDate(tomorrow.getDate() + 1);
-  tomorrow.setHours(startH, startM, 0, 0);
-
-  const nextEnd = new Date(tomorrow);
-  nextEnd.setHours(endH, endM, 0, 0);
+  // Amanhã, no horário de Brasília (UTC-3). Antes usava o relógio do servidor (UTC): a janela
+  // "08:00–18:00" virava 05:00–15:00.
+  const spToday = new Date(now.getTime() - 3 * 60 * 60 * 1000).toISOString().slice(0, 10);
+  const spTomorrow = new Date(`${spToday}T00:00:00Z`);
+  spTomorrow.setUTCDate(spTomorrow.getUTCDate() + 1);
+  const dayStr = spTomorrow.toISOString().slice(0, 10);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const tomorrow = new Date(`${dayStr}T${pad(startH)}:${pad(startM)}:00-03:00`);
+  const nextEnd = new Date(`${dayStr}T${pad(endH)}:${pad(endM)}:00-03:00`);
 
   // Handle overnight windows (e.g., 22:00 -> 06:00)
   if (endH < startH || (endH === startH && endM <= startM)) {
-    nextEnd.setDate(nextEnd.getDate() + 1);
+    nextEnd.setTime(nextEnd.getTime() + 24 * 60 * 60 * 1000);
   }
 
   return { nextStart: tomorrow.toISOString(), nextEnd: nextEnd.toISOString() };
@@ -314,12 +316,15 @@ Deno.serve(async (req) => {
 
           if (list.execution_schedule_type === "scheduled") {
             if (!list.execution_scheduled_time) return false;
+            // Horário de Brasília (UTC-3, sem horário de verão). Antes usava o relógio do servidor
+            // (UTC): "09:00" rodava às 06:00 e o dia da semana virava às 21:00.
             const [h, m] = list.execution_scheduled_time.split(":").map(Number);
-            const scheduledToday = new Date(now);
-            scheduledToday.setHours(h, m, 0, 0);
+            const spNow = new Date(now.getTime() - 3 * 60 * 60 * 1000);
+            const spDate = spNow.toISOString().slice(0, 10);
+            const scheduledToday = new Date(`${spDate}T${String(h).padStart(2, "0")}:${String(m || 0).padStart(2, "0")}:00-03:00`);
             if (now < scheduledToday) return false;
             if (list.execution_days_of_week && list.execution_days_of_week.length > 0) {
-              if (!list.execution_days_of_week.includes(now.getDay())) return false;
+              if (!list.execution_days_of_week.includes(spNow.getUTCDay())) return false;
             }
             if (list.last_executed_at) {
               const lastExec = new Date(list.last_executed_at);
