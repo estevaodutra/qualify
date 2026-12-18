@@ -1,6 +1,5 @@
 import React, { useState, useRef, useEffect } from "react";
 import {
-  Brain,
   Check,
   CheckCheck,
   ChevronLeft,
@@ -31,7 +30,6 @@ import { cn } from "@/lib/utils";
 import { useCompany } from "@/contexts/CompanyContext";
 import { useAuth } from "@/contexts/AuthContext";
 import { useSuperadmin } from "@/hooks/useSuperadmin";
-import { useNavigate } from "react-router-dom";
 import { supabase } from "@/integrations/supabase/client";
 import { useQuery } from "@tanstack/react-query";
 import { criafyService } from "@/services/criafy/criafyService";
@@ -209,7 +207,6 @@ export const ChatCopilotView: React.FC<ChatCopilotViewProps> = ({ onBack }) => {
   const { activeCompanyId, activeCompany } = useCompany();
   const { user } = useAuth();
   const { isSuperadmin } = useSuperadmin();
-  const navigate = useNavigate();
 
   const [inputText, setInputText] = useState("");
   const [isThinking, setIsThinking] = useState(false);
@@ -705,15 +702,6 @@ export const ChatCopilotView: React.FC<ChatCopilotViewProps> = ({ onBack }) => {
             </button>
           </div>
 
-          <Button
-            size="sm"
-            variant="outline"
-            onClick={() => navigate("/criafy")}
-            className="h-8 px-2.5 sm:px-3 rounded-xl text-xs font-semibold gap-1.5 border-border/60 hover:bg-muted transition-colors"
-          >
-            <Brain className="w-3.5 h-3.5 text-purple-600" />
-            <span className="hidden sm:inline">Criafy Hub</span>
-          </Button>
         </div>
       </div>
 

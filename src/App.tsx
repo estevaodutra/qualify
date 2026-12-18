@@ -63,11 +63,6 @@ import MembersPage from "./pages/settings/MembersPage";
 import QuizFunnelsPage from "./pages/quiz/QuizFunnelsPage";
 import QuizEditorPage from "./pages/quiz/QuizEditorPage";
 import QuizPublicPage from "./pages/public/QuizPublicPage";
-import CriafyHub from "./pages/criafy/CriafyHub";
-import ConnectSupoClip from "./pages/criafy/ConnectSupoClip";
-import CriafyTikTokCallback from "./pages/criafy/CriafyTikTokCallback";
-import CriafyYouTubeCallback from "./pages/criafy/CriafyYouTubeCallback";
-import AccountStrategyPage from "./pages/criafy/AccountStrategyPage";
 import SprintOSPage from "./features/sprint-os/ui/SprintOSPage";
 import SprintAppPage from "./features/sprint/SprintAppPage";
 import SprintOSSharedPage from "./features/sprint-os/ui/SprintOSSharedPage";
@@ -181,14 +176,6 @@ const App = () => {
                         </ProtectedRoute>
                       }
                     />
-                    <Route
-                      path="/criafy/connect-supoclip"
-                      element={
-                        <ProtectedRoute>
-                          <ConnectSupoClip />
-                        </ProtectedRoute>
-                      }
-                    />
                     {/* Authenticated routes with AppLayout */}
                     <Route
                       element={
@@ -235,15 +222,12 @@ const App = () => {
                       <Route path="/sprint-os/:workspaceId" element={<SprintOSPage />} />
                       <Route path="/cronogramas" element={<SprintOSPage />} />
                       <Route path="/cronogramas/:workspaceId" element={<SprintOSPage />} />
-                      <Route path="/criafy" element={<CriafyHub />} />
-                      <Route path="/integrations/instagram/callback" element={<CriafyHub />} />
-                      <Route path="/criafy/tiktok/callback" element={<CriafyTikTokCallback />} />
-                      <Route path="/criafy/youtube/callback" element={<CriafyYouTubeCallback />} />
-                      <Route path="/criafy/estrategia/:accountId" element={<AccountStrategyPage />} />
-                      <Route path="/criafy/manual-da-marca" element={<Navigate to="/criafy?tab=manual-marca" replace />} />
-                      <Route path="/criafy/manual-da-marca/:workspaceId" element={<Navigate to="/criafy?tab=manual-marca" replace />} />
-                      <Route path="/manual-da-marca" element={<Navigate to="/criafy?tab=manual-marca" replace />} />
-                      <Route path="/manual-da-marca/:workspaceId" element={<Navigate to="/criafy?tab=manual-marca" replace />} />
+                      {/* Criafy desativada (2026-12): links antigos levam ao Dashboard. */}
+                      <Route path="/criafy" element={<Navigate to="/" replace />} />
+                      <Route path="/criafy/*" element={<Navigate to="/" replace />} />
+                      <Route path="/integrations/instagram/callback" element={<Navigate to="/" replace />} />
+                      <Route path="/manual-da-marca" element={<Navigate to="/" replace />} />
+                      <Route path="/manual-da-marca/:workspaceId" element={<Navigate to="/" replace />} />
                       <Route path="/quiz" element={<QuizFunnelsPage />} />
                       <Route path="/quiz/:id" element={<QuizEditorPage />} />
 
