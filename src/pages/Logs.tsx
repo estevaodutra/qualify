@@ -161,7 +161,11 @@ export default function Logs() {
 
     // Map API logs (Webhook calls & API requests)
     for (const a of apiLogs) {
-      const isExternalWebhookOut = !!a.route || a.endpoint.startsWith("http://") || a.endpoint.startsWith("https://") || a.endpoint.includes("system-webhook");
+      // Evento recebido direto do WAHA (função waha-webhook): é entrada, apesar de ter rota.
+      const isWahaInbound = a.endpoint.includes("/waha-webhook");
+      // Repasse interno do waha-webhook para o webhook-inbound (evento já traduzido).
+      const isWahaTranslated = !isWahaInbound && a.endpoint.includes("webhook-inbound") && (a.requestBody as any)?.provider === "waha";
+      const isExternalWebhookOut = !isWahaInbound && (!!a.route || a.endpoint.startsWith("http://") || a.endpoint.startsWith("https://") || a.endpoint.includes("system-webhook"));
       const direction: "input" | "output" = isExternalWebhookOut ? "output" : "input";
       // Chamada da Qualify ao WhatsApp: mostra por onde passou (n8n ou WAHA direto) e a ação.
       const routeLabel = a.route === "waha-direct" ? "WAHA direto" : a.route === "n8n" ? "n8n" : null;
@@ -181,7 +185,11 @@ export default function Logs() {
         rawDate,
         formattedDate,
         direction,
-        source: routeLabel
+        source: isWahaInbound
+          ? "WAHA → Qualify (direto)"
+          : isWahaTranslated
+          ? "waha-webhook → webhook-inbound"
+          : routeLabel
           ? `Qualify → ${routeLabel}`
           : (a.apiKeyName && a.apiKeyName !== "API Key" ? a.apiKeyName : (a.ipAddress && a.ipAddress !== "Unknown" ? a.ipAddress : (direction === "input" ? "Webhook" : "Sistema"))),
         destination: a.endpoint,
