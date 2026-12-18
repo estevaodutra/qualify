@@ -49,6 +49,10 @@ async function dispatchSingleTask(supabase: any, task: any, supabaseUrl: string,
         body: JSON.stringify({
           campaignId: task.workflow_id,
           sequenceId: task.workflow_id,
+          // Segue pelo caminho de erro da URA na mesma execução, sem recomeçar o fluxo.
+          ...(task.workflow_execution_id
+            ? { executionId: task.workflow_execution_id, startFromNodeId: task.node_id, resumedExecution: true }
+            : {}),
           triggerContext: {
             leadId: task.lead_id,
             respondentPhone: task.phone,

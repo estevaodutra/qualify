@@ -103,6 +103,12 @@ export function UnifiedSequenceBuilder({
   const { saveVersion, isSavingVersion } = useSequences(sequenceId);
   const [localNodes, setLocalNodes] = useState<LocalNode[]>([]);
   const [localConnections, setLocalConnections] = useState<LocalConnection[]>([]);
+  // Última versão de blocos/ligações, para que salvar um não grave a versão velha do outro
+  // (apagar um bloco salvava as ligações novas com a lista antiga de blocos).
+  const latestNodesRef = useRef<LocalNode[]>([]);
+  const latestConnectionsRef = useRef<LocalConnection[]>([]);
+  latestNodesRef.current = localNodes;
+  latestConnectionsRef.current = localConnections;
   const [localWorkflowConfig, setLocalWorkflowConfig] = useState<Record<string, unknown>>(initialWorkflowConfig);
   const [sequenceName, setSequenceName] = useState(initialName);
   const [dealDestinationNames, setDealDestinationNames] = useState<{
@@ -374,7 +380,14 @@ export function UnifiedSequenceBuilder({
     [sequenceId]
   );
 
-  useEffect(() => () => saveChangesDebounced.cancel(), [saveChangesDebounced]);
+  // Ao sair do editor, salva o que ainda estava pendente (antes era descartado: o que fosse editado
+  // no último 1,5 s antes de voltar se perdia).
+  useEffect(() => () => { saveChangesDebounced.flush(); }, [saveChangesDebounced]);
+  useEffect(() => {
+    const onBeforeUnload = () => { saveChangesDebounced.flush(); };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => window.removeEventListener("beforeunload", onBeforeUnload);
+  }, [saveChangesDebounced]);
 
   // Initialize and auto-position if nodes lack coordinates.
   useEffect(() => {
@@ -477,7 +490,8 @@ export function UnifiedSequenceBuilder({
   const updateNodesAndSave = (updater: ((prev: LocalNode[]) => LocalNode[]) | LocalNode[]) => {
     setLocalNodes(prev => {
       const next = typeof updater === "function" ? (updater as (prev: LocalNode[]) => LocalNode[])(prev) : updater;
-      saveChangesDebounced(next, localConnections, localWorkflowConfig, sequenceName);
+      latestNodesRef.current = next;
+      saveChangesDebounced(next, latestConnectionsRef.current, localWorkflowConfig, sequenceName);
       return next;
     });
   };
@@ -485,7 +499,8 @@ export function UnifiedSequenceBuilder({
   const updateConnectionsAndSave = (updater: ((prev: LocalConnection[]) => LocalConnection[]) | LocalConnection[]) => {
     setLocalConnections(prev => {
       const next = typeof updater === "function" ? (updater as (prev: LocalConnection[]) => LocalConnection[])(prev) : updater;
-      saveChangesDebounced(localNodes, next, localWorkflowConfig, sequenceName);
+      latestConnectionsRef.current = next;
+      saveChangesDebounced(latestNodesRef.current, next, localWorkflowConfig, sequenceName);
       return next;
     });
   };
@@ -519,7 +534,9 @@ export function UnifiedSequenceBuilder({
     return allNodeTypes.find(n => n.type === node.nodeType) || allNodeTypes[0];
   };
 
-  const generateNodeId = () => `node_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
+  // UUID desde a criação: o salvamento mantém esse id. Antes ("node_...") cada salvamento gerava um
+  // id novo no banco, e leads esperando resposta nesse bloco ficavam presos (o fluxo não achava o bloco).
+  const generateNodeId = () => crypto.randomUUID();
 
   // Canvas Panning Handlers
   const handleCanvasMouseDown = (e: React.MouseEvent) => {

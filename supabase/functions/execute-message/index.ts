@@ -1993,9 +1993,9 @@ Deno.serve(async (req) => {
           if (triggerContext.customFields) {
             for (const [key, value] of Object.entries(triggerContext.customFields)) {
               const strVal = value !== undefined && value !== null ? (typeof value === 'object' ? JSON.stringify(value) : String(value)) : "";
-              const regex = new RegExp(`\\{\\{${key}\\}\\}`, "gi");
+              const regex = new RegExp(`\\{\\{${escapeRegExp(key)}\\}\\}`, "gi");
               result = result.replace(regex, strVal);
-              const regexSingle = new RegExp(`\\{${key}\\}`, "gi");
+              const regexSingle = new RegExp(`\\{${escapeRegExp(key)}\\}`, "gi");
               result = result.replace(regexSingle, strVal);
             }
           }
@@ -2304,6 +2304,9 @@ Deno.serve(async (req) => {
 
       let activeDestinations = [...effectiveDests];
       const visitCounts = new Map<string, number>();
+      // Como o laço terminou: cancelado pelo usuário, ou interrompido (bloco não encontrado / laço infinito).
+      let stopReason: "cancelled" | "error" | null = null;
+      let stopMessage: string | null = null;
       let activeInstanceId = instance.id; // local state tracker for active channel selector
       const defaultInstance = instance;
       const defaultInstanceId = instance?.id;
@@ -2393,6 +2396,9 @@ Deno.serve(async (req) => {
               await Promise.all([
                 supabase.from("sequence_executions").update({ status: "superseded", error_message: "Substituído por nova execução do mesmo fluxo", updated_at: new Date().toISOString() }).in("id", oldIds),
                 supabase.from("workflow_executions").update({ status: "cancelled", finished_at: new Date().toISOString(), error_message: "Substituído por nova execução do mesmo fluxo" }).in("id", oldIds),
+                // Perguntas pendentes da execução antiga também saem de cena (senão o "sem resposta"
+                // dela disparava depois e ressuscitava a execução substituída).
+                supabase.from("workflow_user_inputs").update({ status: "cancelled", updated_at: new Date().toISOString() }).in("execution_id", oldIds).eq("status", "waiting"),
               ]);
             }
           }
@@ -2404,6 +2410,52 @@ Deno.serve(async (req) => {
       try {
         if (isResumedExecution && (executionId || workflowExecutionId)) {
           if (executionId) workflowExecutionId = executionId;
+          // Execução parada pelo usuário (ou substituída) não volta a rodar: antes a retomada gravava
+          // "running" por cima de "cancelled" e mandava o resto do fluxo.
+          const { data: currentRun } = await supabase
+            .from("workflow_executions")
+            .select("status")
+            .eq("id", workflowExecutionId)
+            .maybeSingle();
+          // Fluxo desativado depois que a execução parou: resposta, fim de espera ou URA não seguem mais.
+          let sequenceInactive = false;
+          if (effectiveSequenceId && !triggerContext?.isTest) {
+            const { data: seqRow } = await supabase
+              .from("message_sequences")
+              .select("active")
+              .eq("id", effectiveSequenceId)
+              .maybeSingle();
+            sequenceInactive = seqRow?.active === false;
+          }
+          if (currentRun?.status === "cancelled" || sequenceInactive) {
+            console.log(`[ExecuteMessage] 🛑 Execução ${workflowExecutionId} ${sequenceInactive ? "é de um fluxo desativado" : "foi cancelada"}; não retoma.`);
+            if (sequenceInactive && currentRun?.status !== "cancelled") {
+              await supabase.from("workflow_executions")
+                .update({ status: "cancelled", finished_at: new Date().toISOString(), error_message: "Fluxo desativado" })
+                .eq("id", workflowExecutionId);
+            }
+            await supabase.from("sequence_executions")
+              .update({ status: "cancelled", updated_at: new Date().toISOString() })
+              .eq("id", workflowExecutionId);
+            return new Response(
+              JSON.stringify({ success: true, status: "cancelled", executionId: workflowExecutionId, message: "Execução cancelada; nada foi enviado." }),
+              { headers: { ...corsHeaders, "Content-Type": "application/json" } }
+            );
+          }
+          // Retomada sem próximo bloco (pausa antiga gravada sem destino): termina em vez de recomeçar
+          // do primeiro bloco.
+          if (!startFromNodeId && !(triggerContext?.resumedFromPoll && triggerContext?.resumeNodeId) && !triggerContext?.uraResult) {
+            console.log(`[ExecuteMessage] Retomada de ${workflowExecutionId} sem próximo bloco: encerrando como concluída.`);
+            const finishedAt = new Date().toISOString();
+            await Promise.all([
+              supabase.from("workflow_executions").update({ status: "success", finished_at: finishedAt }).eq("id", workflowExecutionId),
+              supabase.from("sequence_executions").update({ status: "completed", updated_at: finishedAt }).eq("id", workflowExecutionId),
+            ]);
+            return new Response(
+              JSON.stringify({ success: true, status: "completed", executionId: workflowExecutionId, message: "Nada a executar depois da pausa." }),
+              { headers: { ...corsHeaders, "Content-Type": "application/json" } }
+            );
+          }
           await supabase.from("workflow_executions").update({ status: "running", updated_at: new Date().toISOString() }).eq("id", workflowExecutionId);
         } else {
           const { data: newExecution, error: newExecutionError } = await supabase
@@ -2495,6 +2547,8 @@ Deno.serve(async (req) => {
 
           if (!node) {
             console.error(`[ExecuteMessage] ❌ Could not recover node ${currentNodeId} in sequence, terminating execution.`);
+            stopReason = "error";
+            stopMessage = `Bloco ${currentNodeId} não existe mais no fluxo (apagado com leads esperando nele).`;
             break;
           }
         }
@@ -2503,6 +2557,8 @@ Deno.serve(async (req) => {
         const visits = (visitCounts.get(node.id) || 0) + 1;
         if (visits > 5) {
           console.error(`[ExecuteMessage] Loop limit exceeded at node ${node.id} (${node.node_type}). Terminating execution.`);
+          stopReason = "error";
+          stopMessage = `O fluxo passou mais de 5 vezes pelo bloco ${node.id} (laço): execução interrompida.`;
           break;
         }
         visitCounts.set(node.id, visits);
@@ -2516,6 +2572,7 @@ Deno.serve(async (req) => {
             .maybeSingle();
           if (execCheck?.status === "cancelled") {
             console.log(`[ExecuteMessage] 🛑 Execução ${workflowExecutionId} foi cancelada pelo usuário. Encerrando processamento.`);
+            stopReason = "cancelled";
             break;
           }
         }
@@ -2689,7 +2746,7 @@ Deno.serve(async (req) => {
 
               if (ctx?.customFields && typeof ctx.customFields === "object") {
                 for (const [key, value] of Object.entries(ctx.customFields)) {
-                  const regex = new RegExp(`\\{\\{${key}\\}\\}`, "g");
+                  const regex = new RegExp(`\\{\\{${escapeRegExp(key)}\\}\\}`, "g");
                   res = res.replace(regex, String(value || ""));
                 }
               }
@@ -4337,7 +4394,11 @@ Deno.serve(async (req) => {
             context: triggerContext || {}
           };
           
-          if (delayMs > MAX_DELAY_MS) {
+          if (!nextNodeId) {
+            // Espera sem nada depois: o fluxo termina aqui. Antes salvava a pausa sem próximo passo e,
+            // ao retomar, o fluxo recomeçava do primeiro bloco (todo dia, sem fim).
+            console.log(`[ExecuteMessage] Delay ${node.id} é o último bloco: encerrando o fluxo.`);
+          } else if (delayMs > MAX_DELAY_MS) {
             // Save execution state
             const { data: savedExecution, error: saveError } = await supabase
               .from("sequence_executions")
@@ -4370,10 +4431,9 @@ Deno.serve(async (req) => {
             
             if (saveError) {
               console.error("[ExecuteMessage] Failed to save execution state:", saveError);
-              // Continue with capped delay as fallback
-              const effectiveDelay = Math.min(delayMs, MAX_DELAY_MS);
-              console.log(`[ExecuteMessage] ⏱️ Fallback: waiting ${effectiveDelay}ms`);
-              await new Promise(resolve => setTimeout(resolve, effectiveDelay));
+              // Sem conseguir agendar a retomada, NÃO segue: antes esperava 20 s e mandava o resto do
+              // fluxo na hora ("esperar 1 dia" virava 20 segundos).
+              throw new Error(`Não foi possível agendar a espera de ${normalized.value} ${normalized.unit}: ${saveError.message}`);
             } else {
               console.log(`[ExecuteMessage] ✅ Execution ${savedExecution.id} paused, will resume at ${resumeAt.toISOString()}`);
 
@@ -6943,14 +7003,22 @@ Deno.serve(async (req) => {
             finalDurationMs = Math.max(0, Date.now() - new Date(origWf.started_at).getTime());
           }
         }
-        await supabase.from("workflow_executions")
-          .update({
-            status: nodesFailed === 0 ? "success" : "error",
-            finished_at: new Date().toISOString(),
-            duration_ms: finalDurationMs,
-            error_message: nodesFailed > 0 ? (firstNodeError || `${nodesFailed} node(s) failed`) : null,
-          })
-          .eq("id", workflowExecutionId);
+        if (stopReason === "cancelled") {
+          // Parada pelo usuário: fica "cancelada", não "sucesso".
+          await supabase.from("workflow_executions")
+            .update({ status: "cancelled", finished_at: new Date().toISOString(), duration_ms: finalDurationMs })
+            .eq("id", workflowExecutionId);
+        } else {
+          const failed = nodesFailed > 0 || stopReason === "error";
+          await supabase.from("workflow_executions")
+            .update({
+              status: failed ? "error" : "success",
+              finished_at: new Date().toISOString(),
+              duration_ms: finalDurationMs,
+              error_message: failed ? (stopMessage || firstNodeError || `${nodesFailed} node(s) failed`) : null,
+            })
+            .eq("id", workflowExecutionId);
+        }
       } catch (err) {
         console.error("[ExecuteMessage] Failed to finalize workflow_executions row (non-fatal):", err);
       }
@@ -7007,3 +7075,8 @@ Deno.serve(async (req) => {
     );
   }
 });
+
+/** Nome de campo vira texto literal na expressão (ex.: "Interesse (produto)" quebrava o fluxo). */
+function escapeRegExp(value: string): string {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}

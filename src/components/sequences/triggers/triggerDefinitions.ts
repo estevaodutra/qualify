@@ -255,7 +255,7 @@ export const TRIGGER_DEFINITIONS: Record<string, TriggerDefinition> = {
     category: "leads",
     icon: Search,
     color: "bg-violet-600",
-    status: "available",
+    status: "coming_soon", // nada no backend dispara este gatilho ainda
     supportedBy: [],
     defaultConfig: {},
     summaryBuilder: () => ({ title: "Lead encontrado na prospecção" }),
@@ -268,7 +268,7 @@ export const TRIGGER_DEFINITIONS: Record<string, TriggerDefinition> = {
     category: "leads",
     icon: Radar,
     color: "bg-violet-700",
-    status: "available",
+    status: "coming_soon", // nada no backend dispara este gatilho ainda
     supportedBy: [],
     defaultConfig: {},
     summaryBuilder: () => ({ title: "Prospecção concluída" }),
@@ -323,7 +323,7 @@ export const TRIGGER_DEFINITIONS: Record<string, TriggerDefinition> = {
     category: "negocios",
     icon: Award,
     color: "bg-orange-500",
-    status: "available",
+    status: "coming_soon", // nada no backend dispara este gatilho ainda
     supportedBy: ["dispatch_sequence"],
     defaultConfig: {},
     configComponent: PipelineChangedTriggerConfig,
@@ -363,7 +363,7 @@ export const TRIGGER_DEFINITIONS: Record<string, TriggerDefinition> = {
     category: "negocios",
     icon: Trash2,
     color: "bg-red-600",
-    status: "available",
+    status: "coming_soon", // nada no backend dispara este gatilho ainda
     supportedBy: ["dispatch_sequence"],
     defaultConfig: {},
     summaryBuilder: () => ({ title: "Negócio removido" }),
@@ -376,7 +376,7 @@ export const TRIGGER_DEFINITIONS: Record<string, TriggerDefinition> = {
     category: "leads",
     icon: Tag,
     color: "bg-indigo-500",
-    status: "available",
+    status: "coming_soon", // nada no backend dispara este gatilho ainda
     supportedBy: ["dispatch_sequence"],
     defaultConfig: {},
     summaryBuilder: () => ({ title: "Tag adicionada" }),
@@ -389,7 +389,7 @@ export const TRIGGER_DEFINITIONS: Record<string, TriggerDefinition> = {
     category: "leads",
     icon: Tag,
     color: "bg-indigo-400",
-    status: "available",
+    status: "coming_soon", // nada no backend dispara este gatilho ainda
     supportedBy: ["dispatch_sequence"],
     defaultConfig: {},
     summaryBuilder: () => ({ title: "Tag removida" }),
@@ -402,7 +402,7 @@ export const TRIGGER_DEFINITIONS: Record<string, TriggerDefinition> = {
     category: "atividades",
     icon: CalendarPlus,
     color: "bg-rose-600",
-    status: "available",
+    status: "coming_soon", // nada no backend dispara este gatilho ainda
     supportedBy: [],
     defaultConfig: {},
     summaryBuilder: () => ({ title: "Agendamento criado" }),

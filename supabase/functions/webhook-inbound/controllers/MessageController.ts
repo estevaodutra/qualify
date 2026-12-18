@@ -196,8 +196,9 @@ export async function processMessageEvent(
 
         console.log(`[MessageController] Inbound response parsed: type=${detectedMediaType}, text="${trimmedText}", mediaUrl="${mediaUrl}", effectiveResponse="${effectiveResponseText}"`);
 
-        // Mark session as answered
-        await supabase
+        // Marca como respondida com reserva atômica: a mesma mensagem entregue duas vezes (ou junto
+        // com o tempo esgotado) não retoma o fluxo duas vezes.
+        const { data: claimedInput } = await supabase
           .from("workflow_user_inputs")
           .update({
             status: "answered",
@@ -205,7 +206,12 @@ export async function processMessageEvent(
             answered_at: new Date().toISOString(),
             updated_at: new Date().toISOString(),
           })
-          .eq("id", pendingInput.id);
+          .eq("id", pendingInput.id)
+          .eq("status", "waiting")
+          .select("id");
+        if (!claimedInput || claimedInput.length === 0) {
+          throw new Error(`user_input ${pendingInput.id} já foi respondida ou expirou; nada a retomar`);
+        }
 
         // Update lead core or custom field if target_field is configured
         let isNameField = false;
@@ -340,7 +346,8 @@ export async function processMessageEvent(
             await supabase
               .from("workflow_executions")
               .update({ status: "running", updated_at: new Date().toISOString() })
-              .eq("id", pendingInput.execution_id);
+              .eq("id", pendingInput.execution_id)
+              .neq("status", "cancelled"); // execução parada continua parada
           }
 
           try {
