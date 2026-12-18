@@ -290,7 +290,7 @@ export async function callWhatsAppProvider(
   let resolvedInstanceToken = instanceToken;
   let resolvedInternalDbId = internalDbId;
   // Instância marcada para falar direto com o WAHA (instances.transport = 'direct'); ver _shared/waha-direct.ts.
-  let directInstance: { id: string; external_instance_id: string | null; user_id: string | null } | null = null;
+  let directInstance: { id: string; external_instance_id: string | null; user_id: string | null; inbound_transport: string | null } | null = null;
   let instanceUserId: string | null = null;
 
   try {
@@ -320,7 +320,12 @@ export async function callWhatsAppProvider(
         resolvedInternalDbId = instance.id;
         instanceUserId = instance.user_id || null;
         if (instance.transport === "direct") {
-          directInstance = { id: instance.id, external_instance_id: instance.external_instance_id, user_id: instanceUserId };
+          directInstance = {
+            id: instance.id,
+            external_instance_id: instance.external_instance_id,
+            user_id: instanceUserId,
+            inbound_transport: instance.inbound_transport ?? null,
+          };
         }
 
         if (instance.user_id && triggerN8n) {
