@@ -15,6 +15,8 @@
 
 import { normalizeState } from "./instance-session.ts";
 import { logProviderTraffic, parseForLog } from "./provider-traffic-log.ts";
+import { QUALIFY_WAHA_EVENTS } from "./waha-inbound.ts";
+import { INBOUND_SECRET_HEADER } from "./inbound-auth.ts";
 
 const DIRECT_ACTIONS = new Set([
   "instance.status",
@@ -53,6 +55,8 @@ interface Ctx {
   action: string;
   instanceId: string;
   userId: string | null;
+  /** Quem recebe os eventos da sessão: "direct" (waha-webhook da Qualify) ou "n8n". */
+  inbound: "direct" | "n8n";
 }
 
 async function wahaFetch(ctx: Ctx, path: string, init: { method?: string; body?: unknown } = {}): Promise<Response> {
@@ -119,15 +123,44 @@ interface WebhookConfig {
   [key: string]: unknown;
 }
 
+/** URL pública da função que recebe os eventos do WAHA direto na Qualify (supabase/functions/waha-webhook). */
+export function qualifyWebhookUrl(): string {
+  const base = String(Deno.env.get("QUALIFY_PUBLIC_SUPABASE_URL") || "https://qualify-supabase.d2x.site").replace(/\/+$/, "");
+  return `${base}/functions/v1/waha-webhook`;
+}
+
+/** Webhook da Qualify: todos os eventos que a Qualify processa, com o segredo no cabeçalho. */
+function qualifyWebhook(): WebhookConfig {
+  const secret = Deno.env.get("WAHA_WEBHOOK_SECRET");
+  // A chave anon é pública: só serve para o gateway aceitar a chamada se ele exigir JWT. Quem autentica
+  // de verdade é o segredo em x-qualify-webhook-secret.
+  const anonKey = Deno.env.get("SUPABASE_ANON_KEY");
+  const customHeaders = [
+    ...(secret ? [{ name: INBOUND_SECRET_HEADER, value: secret }] : []),
+    ...(anonKey ? [{ name: "Authorization", value: `Bearer ${anonKey}` }] : []),
+  ];
+  return {
+    url: qualifyWebhookUrl(),
+    events: [...QUALIFY_WAHA_EVENTS],
+    retries: DEFAULT_RETRIES,
+    ...(customHeaders.length ? { customHeaders } : {}),
+  };
+}
+
+/** Webhooks da sessão conforme quem recebe os eventos da instância (instances.inbound_transport). */
+async function desiredWebhooks(ctx: Ctx): Promise<WebhookConfig[]> {
+  return ctx.inbound === "direct" ? [qualifyWebhook()] : await n8nWebhooks(ctx);
+}
+
 /**
- * Webhooks para uma sessão nova, iguais aos que o fluxo do n8n (Manager Instance) configura.
+ * Webhooks do n8n, iguais aos que o fluxo "Manager Instance" configura.
  *
- * O n8n monta a lista a partir da tabela "WAHA | Webhooks" (url + evento). Enquanto a entrada de
- * eventos ainda passa pelo n8n, a Qualify usa a mesma lista: junta os webhooks de todas as sessões
- * que já existem no WAHA (uma entrada por URL, somando os eventos), assim nenhum evento fica de fora.
+ * O n8n monta a lista a partir da tabela "WAHA | Webhooks" (url + evento). A Qualify junta os webhooks
+ * de todas as sessões que já existem no WAHA (uma entrada por URL, somando os eventos), sem o da
+ * própria Qualify, assim nenhum evento fica de fora.
  * WAHA_SESSION_WEBHOOKS (JSON no formato do WAHA) substitui essa cópia, se estiver configurada.
  */
-async function webhooksForNewSession(ctx: Ctx): Promise<WebhookConfig[]> {
+async function n8nWebhooks(ctx: Ctx): Promise<WebhookConfig[]> {
   const envJson = Deno.env.get("WAHA_SESSION_WEBHOOKS");
   if (envJson) {
     try {
@@ -145,7 +178,7 @@ async function webhooksForNewSession(ctx: Ctx): Promise<WebhookConfig[]> {
     for (const s of Array.isArray(sessions) ? sessions : []) {
       for (const hook of Array.isArray(s?.config?.webhooks) ? s.config.webhooks : []) {
         const url = String(hook?.url || "").trim();
-        if (!url) continue;
+        if (!url || url === qualifyWebhookUrl()) continue;
         const current = byUrl.get(url) || { ...hook, url, events: [], retries: hook?.retries || DEFAULT_RETRIES };
         for (const event of Array.isArray(hook?.events) ? hook.events : []) {
           if (!current.events.includes(event)) current.events.push(event);
@@ -163,6 +196,50 @@ async function webhooksForNewSession(ctx: Ctx): Promise<WebhookConfig[]> {
   return [...byUrl.values()];
 }
 
+/**
+ * Deixa os webhooks de uma sessão que já existe de acordo com instances.inbound_transport.
+ *  - 'direct': a sessão manda tudo só para a Qualify (troca os webhooks do n8n pelo da Qualify).
+ *  - 'n8n': só mexe se a sessão estiver apontando para a Qualify (volta para os webhooks do n8n).
+ * Atualizar a configuração reinicia a sessão no WAHA por alguns segundos (o login é mantido), então
+ * só atualiza quando há diferença.
+ */
+async function syncSessionWebhooks(ctx: Ctx, session: string, data: any): Promise<boolean> {
+  const current: any[] = Array.isArray(data?.config?.webhooks) ? data.config.webhooks : [];
+  const qualifyUrl = qualifyWebhookUrl();
+  const pointsToQualify = current.some((h) => String(h?.url || "").trim() === qualifyUrl);
+
+  if (ctx.inbound === "direct") {
+    const wanted = qualifyWebhook();
+    const hook = current.find((h) => String(h?.url || "").trim() === qualifyUrl);
+    const hasAllEvents = !!hook && wanted.events.every((e) => Array.isArray(hook.events) && hook.events.includes(e));
+    // Compara só os nomes dos cabeçalhos: se o WAHA mascarar os valores ao devolver a configuração,
+    // comparar valores faria a sessão ser reiniciada a cada consulta.
+    const wantedNames: string[] = ((wanted.customHeaders as any[]) || []).map((h) => String(h.name).toLowerCase());
+    const currentNames: string[] = (Array.isArray(hook?.customHeaders) ? hook.customHeaders : []).map((h: any) => String(h?.name || "").toLowerCase());
+    const secretOk = wantedNames.every((n) => currentNames.includes(n));
+    if (current.length === 1 && hasAllEvents && secretOk) return false;
+  } else if (!pointsToQualify) {
+    return false;
+  }
+
+  const webhooks = await desiredWebhooks(ctx);
+  if (ctx.inbound !== "direct" && webhooks.length === 0) {
+    console.warn(`[waha-direct] Sessão ${session}: sem webhooks do n8n para restaurar; configuração mantida.`);
+    return false;
+  }
+
+  const response = await wahaFetch(ctx, sessionPath(session), {
+    method: "PUT",
+    body: { name: session, config: { ...(data?.config || {}), webhooks } },
+  });
+  if (!response.ok) {
+    console.warn(`[waha-direct] Sessão ${session}: WAHA não atualizou os webhooks (HTTP ${response.status}).`);
+    return false;
+  }
+  console.log(`[waha-direct] Sessão ${session}: eventos agora vão para ${ctx.inbound === "direct" ? "a Qualify" : "o n8n"}.`);
+  return true;
+}
+
 /** Garante que a sessão existe e está iniciada; espera ela sair dos estados de inicialização. */
 async function ensureSessionStarted(ctx: Ctx, session: string): Promise<{ state: string; data: any }> {
   let { status, data } = await getSession(ctx, session);
@@ -170,7 +247,7 @@ async function ensureSessionStarted(ctx: Ctx, session: string): Promise<{ state:
   if (status === 404) {
     // Mesmo corpo que o fluxo do n8n usa: NOWEB com store ligado (conversas, contatos e grupos
     // ficam disponíveis) e os webhooks de eventos. Cria parada e inicia em seguida, como o n8n.
-    const webhooks = await webhooksForNewSession(ctx);
+    const webhooks = await desiredWebhooks(ctx);
     const created = await wahaFetch(ctx, "/api/sessions", {
       method: "POST",
       body: {
@@ -190,6 +267,7 @@ async function ensureSessionStarted(ctx: Ctx, session: string): Promise<{ state:
   } else if (status >= 400) {
     throw new Error(`WAHA status error (${status}) para a sessão ${session}: ${JSON.stringify(data)}`);
   } else {
+    await syncSessionWebhooks(ctx, session, data);
     const state = normalizeState(data?.status);
     if (state === "STOPPED") {
       await wahaFetch(ctx, `${sessionPath(session)}/start`, { method: "POST" });
@@ -218,6 +296,16 @@ async function handleStatus(ctx: Ctx, session: string): Promise<Response> {
   if (status !== 200) {
     // Sem resposta clara do WAHA: erro, para quem chama manter o status atual (ver refresh-instance-status).
     return json({ error: `WAHA respondeu HTTP ${status}`, details: data }, status >= 400 ? status : 502);
+  }
+  // Sessão conectada cujos webhooks não batem com instances.inbound_transport: ajusta aqui (o cron passa
+  // a cada 5 min, então marcar a instância basta). O WAHA reinicia a sessão por alguns segundos; a
+  // resposta abaixo usa o estado lido antes, para não marcar a instância como desconectada.
+  if (normalizeState(data?.status) === "WORKING") {
+    try {
+      await syncSessionWebhooks(ctx, session, data);
+    } catch (err: any) {
+      console.warn(`[waha-direct] Sessão ${session}: falha ao ajustar webhooks:`, err?.message || err);
+    }
   }
   return json({
     session_id: session,
@@ -288,11 +376,16 @@ async function handleDisconnect(ctx: Ctx, session: string): Promise<Response> {
 
 export async function callWahaDirect(
   action: string,
-  instance: { id: string; external_instance_id?: string | null; user_id?: string | null },
+  instance: { id: string; external_instance_id?: string | null; user_id?: string | null; inbound_transport?: string | null },
   content: Record<string, any>,
 ): Promise<Response> {
   const session = directSessionName(instance);
-  const ctx: Ctx = { action, instanceId: instance.id, userId: instance.user_id ?? null };
+  const ctx: Ctx = {
+    action,
+    instanceId: instance.id,
+    userId: instance.user_id ?? null,
+    inbound: instance.inbound_transport === "direct" ? "direct" : "n8n",
+  };
   console.log(`[waha-direct] ${action} -> sessão ${session}`);
 
   switch (action) {

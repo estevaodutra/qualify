@@ -66,6 +66,7 @@ jobs:
           URA_WEBHOOK_SECRET: ${{ secrets.URA_WEBHOOK_SECRET }}
           WAHA_API_KEY: ${{ secrets.WAHA_API_KEY }}
           WAHA_BASE_URL: ${{ secrets.WAHA_BASE_URL }}
+          WAHA_WEBHOOK_SECRET: ${{ secrets.WAHA_WEBHOOK_SECRET }}
         run: |
           set -eu
           test -n "$INSTAGRAM_APP_SECRET"
@@ -88,7 +89,7 @@ jobs:
             printf 'YOUTUBE_CLIENT_ID=%s\nYOUTUBE_CLIENT_SECRET=%s\n' "$YOUTUBE_CLIENT_ID" "$YOUTUBE_CLIENT_SECRET" >> "$secret_file"
           fi
           # Segredos opcionais do WhatsApp/URA: sem eles, os webhooks seguem aceitando chamadas (com aviso no log).
-          for name in WHATSAPP_WEBHOOK_SECRET URA_WEBHOOK_SECRET WAHA_API_KEY WAHA_BASE_URL; do
+          for name in WHATSAPP_WEBHOOK_SECRET URA_WEBHOOK_SECRET WAHA_API_KEY WAHA_BASE_URL WAHA_WEBHOOK_SECRET; do
             value="${!name:-}"
             if [ -n "$value" ]; then
               printf '%s=%s\n' "$name" "$value" >> "$secret_file"
