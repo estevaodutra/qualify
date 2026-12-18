@@ -55,14 +55,14 @@ export function parseNotificationTarget(
   if (entity && entity.startsWith("criafy_metrics:")) {
     return {
       type: "criafy_metrics",
-      url: link || "/criafy?tab=insights",
+      url: "/alerts", // Criafy desativada
     };
   }
 
   if (entity && entity.startsWith("criafy_publication:")) {
     return {
       type: "criafy_publication",
-      url: link || "/criafy",
+      url: "/alerts", // Criafy desativada
     };
   }
 
