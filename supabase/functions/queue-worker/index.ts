@@ -96,7 +96,24 @@ Deno.serve(async (req) => {
         }
 
         // Atualizar o registro pendente na tabela chat_messages se for do chat
-        if (item.source_type === 'chat' && item.conversation_id) {
+        const sentId = waResult.messageId || waResult.zaapId || null;
+        // Com o recebimento direto do WAHA, a cópia da mensagem enviada costuma chegar antes desta
+        // linha e já gravar o id na mensagem pendente (ver waha-webhook). Nesse caso não há o que
+        // atualizar; sem esta checagem, outra mensagem pendente com o mesmo texto levaria este id.
+        let alreadyLinked = false;
+        if (item.source_type === 'chat' && item.conversation_id && sentId) {
+          const keyId = String(sentId).split("_").length >= 3 ? String(sentId).split("_")[2] : String(sentId);
+          const { data: linked } = await adminClient
+            .from("chat_messages")
+            .select("id")
+            .eq("conversation_id", item.conversation_id)
+            .or(`message_id.eq.${sentId},message_id.ilike.%${keyId}%`)
+            .limit(1)
+            .maybeSingle();
+          alreadyLinked = !!linked?.id;
+        }
+
+        if (item.source_type === 'chat' && item.conversation_id && !alreadyLinked) {
             // Find the pending message to update
             const { data: pendingMsgs } = await adminClient
               .from("chat_messages")
@@ -104,6 +121,7 @@ Deno.serve(async (req) => {
               .eq("conversation_id", item.conversation_id)
               .eq("status", "pending")
               .eq("body", item.body || "")
+              .is("message_id", null)
               .order("created_at", { ascending: true })
               .limit(1);
 
@@ -113,7 +131,7 @@ Deno.serve(async (req) => {
                 .from("chat_messages")
                 .update({
                     status: "sent",
-                    message_id: waResult.messageId || waResult.zaapId || null,
+                    message_id: sentId,
                 })
                 .eq("id", pendingId);
                 
