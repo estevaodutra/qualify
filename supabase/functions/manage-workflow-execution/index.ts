@@ -59,6 +59,14 @@ serve(async (req) => {
           .eq("id", executionId);
       }
 
+      // Pergunta esperando resposta fica suspensa: sem isso, a resposta do contato (ou o tempo
+      // esgotado) fazia o fluxo pausado andar.
+      await supabase
+        .from("workflow_user_inputs")
+        .update({ status: "cancelled", updated_at: new Date().toISOString() })
+        .eq("execution_id", executionId)
+        .eq("status", "waiting");
+
       // 2. Update workflow_executions
       if (wfExec) {
         await supabase
@@ -86,14 +94,22 @@ serve(async (req) => {
 
       // 1. Cancel sequence_executions
       if (seqExec) {
-        await supabase
+        const { error: seqCancelError } = await supabase
           .from("sequence_executions")
           .update({
             status: "cancelled",
             error_message: cancelReason,
+            resume_at: null,
             updated_at: now,
           })
           .eq("id", executionId);
+        // Antes o erro era ignorado: a tela mostrava "cancelada" e o agendador retomava o fluxo depois.
+        if (seqCancelError) {
+          return new Response(
+            JSON.stringify({ success: false, error: `Não foi possível parar a execução: ${seqCancelError.message}` }),
+            { status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" } }
+          );
+        }
       }
 
       // 2. Cancel workflow_executions

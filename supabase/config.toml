@@ -163,3 +163,6 @@ verify_jwt = false
 
 [functions.criafy-data-deletion]
 verify_jwt = false
+
+[functions.criafy-scheduler-worker]
+verify_jwt = false

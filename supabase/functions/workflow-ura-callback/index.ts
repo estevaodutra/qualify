@@ -88,6 +88,15 @@ Deno.serve(async (req) => {
 
     console.log(`[URA Callback] Found task ${task.id} for lead ${task.lead_id}`);
 
+    // Retorno repetido da mesma ligação (a operadora reenvia): a tarefa já foi concluída e o fluxo
+    // já seguiu. Sem isso, o fluxo andava duas vezes.
+    if (task.completed_at) {
+      console.log(`[URA Callback] Task ${task.id} já concluída; retorno repetido ignorado.`);
+      return new Response(JSON.stringify({ ok: true, duplicate: true }), {
+        headers: { ...corsHeaders, "Content-Type": "application/json" },
+      });
+    }
+
     // 2. Map status outcomes
     let finalStatus = "failed";
     let workflowOutcome = "failed";
@@ -204,6 +213,11 @@ Deno.serve(async (req) => {
         body: JSON.stringify({
           campaignId: task.workflow_id,
           sequenceId: task.workflow_id,
+          // Retoma a MESMA execução a partir do bloco de URA (antes recomeçava o fluxo do primeiro
+          // bloco e reenviava tudo o que veio antes da ligação).
+          ...(task.workflow_execution_id
+            ? { executionId: task.workflow_execution_id, startFromNodeId: task.node_id, resumedExecution: true }
+            : {}),
           triggerContext: {
             leadId: task.lead_id,
             respondentPhone: task.phone,

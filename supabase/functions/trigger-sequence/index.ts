@@ -158,7 +158,10 @@ Deno.serve(async (req) => {
     }
 
     const typedSequence = sequence as MessageSequence;
-    const isManualTest = !!(triggerIdFromUrl || payload.triggerId || payload.trigger_id);
+    // Teste manual só quando o editor diz que é teste. Antes, qualquer chamada com triggerId (inclusive
+    // os disparos automáticos por palavra-chave, negócio e webhook) contava como teste: fluxo
+    // desativado rodava mesmo assim e, sem telefone, mandava para um número qualquer.
+    const isManualTest = (payload.triggerContext as any)?.isTest === true || (payload as any).isTest === true;
 
     // Validate sequence is active (unless this is a manual test from the editor)
     if (!typedSequence.active && !isManualTest) {
@@ -418,6 +421,33 @@ Deno.serve(async (req) => {
       }
     }
 
+    // Sem conexão definida: usa o número em que o contato já conversa (conversa mais recente com uma
+    // conexão ativa). Antes pegava a primeira conexão da empresa, e o lead recebia de outro número,
+    // abrindo uma segunda conversa.
+    if (!primaryInstanceId && !isGroupMode) {
+      const rawPhone = String(destinationPhone || "").replace(/\D/g, "");
+      const companyIdForConv = typedSequence.company_id || typedCampaign.company_id;
+      if (rawPhone.length >= 8 && companyIdForConv) {
+        try {
+          const { data: convs } = await supabase
+            .from("chat_conversations")
+            .select("instance_id, last_message_at, instances!inner(status)")
+            .eq("company_id", companyIdForConv)
+            .like("contact_phone", `%${rawPhone.slice(-8)}`)
+            .not("instance_id", "is", null)
+            .order("last_message_at", { ascending: false, nullsFirst: false })
+            .limit(5);
+          const live = (convs || []).find((c: any) => c.instances?.status === "connected");
+          if (live?.instance_id) {
+            primaryInstanceId = live.instance_id;
+            console.log(`[TriggerSequence] Conexão da conversa do contato: ${primaryInstanceId}`);
+          }
+        } catch (convErr) {
+          console.warn("[TriggerSequence] Falha ao achar a conexão da conversa (segue com a padrão):", convErr);
+        }
+      }
+    }
+
     // If still no instance specified in config, resolve active connected instance for company/user
     if (!primaryInstanceId) {
       const companyId = typedSequence.company_id || typedCampaign.company_id;
@@ -441,7 +471,8 @@ Deno.serve(async (req) => {
 
     if (!isGroupMode && !destinationPhone) {
       if (isManualTest) {
-        let testPhone = "5511999999999";
+        // Sem número fixo de reserva: o teste vai para o próprio número da conexão, ou não vai.
+        let testPhone = "";
         if (primaryInstanceId) {
           const { data: inst } = await supabase
             .from("instances")

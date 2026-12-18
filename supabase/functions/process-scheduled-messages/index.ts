@@ -399,11 +399,19 @@ Deno.serve(async (req) => {
 
           console.log(`[Scheduler] Resuming execution ${execution.id} from node ${execution.current_node_index} (isDispatch: ${isDispatch})`);
 
-          // Mark as running to prevent duplicate processing
-          await supabase
+          // Reserva atômica: só segue quem conseguir trocar paused -> running. Antes, duas rodadas do
+          // agendador (a cada minuto, e uma rodada pode passar de 1 minuto) retomavam a mesma
+          // execução e o lead recebia as mensagens em dobro.
+          const { data: claimed, error: claimError } = await supabase
             .from("sequence_executions")
             .update({ status: "running", updated_at: new Date().toISOString() })
-            .eq("id", execution.id);
+            .eq("id", execution.id)
+            .eq("status", "paused")
+            .select("id");
+          if (claimError || !claimed || claimed.length === 0) {
+            console.log(`[Scheduler] Execution ${execution.id} já foi retomada por outra rodada; pulando.`);
+            continue;
+          }
 
           // Call the appropriate edge function to continue processing
           const fetchUrl = isDispatch 
@@ -476,14 +484,20 @@ Deno.serve(async (req) => {
 
         for (const input of expiredInputs) {
           try {
-            // Mark as timeout immediately to prevent duplicate runs
-            await supabase
+            // Reserva atômica: se o contato respondeu agora (status já mudou) ou outra rodada pegou,
+            // não segue pelo caminho de "sem resposta".
+            const { data: claimedInput } = await supabase
               .from("workflow_user_inputs")
               .update({
                 status: "timeout",
                 updated_at: nowIso,
               })
-              .eq("id", input.id);
+              .eq("id", input.id)
+              .eq("status", "waiting")
+              .select("id");
+            if (!claimedInput || claimedInput.length === 0) {
+              continue;
+            }
 
             console.log(`[Scheduler] Marked user input ${input.id} as timeout (node ${input.node_id}, sequence ${input.sequence_id}, phone ${input.phone})`);
 
