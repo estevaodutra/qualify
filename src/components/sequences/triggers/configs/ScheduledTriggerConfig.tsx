@@ -165,14 +165,13 @@ export function ScheduledTriggerConfig({ config, onChange }: TriggerConfigCompon
               <Input
                 placeholder="Ex: 1, 5, 15, 30"
                 className="h-9 bg-white text-sm"
-                value={((config.daysOfMonth as number[]) || []).join(", ")}
+                value={(config.daysOfMonthRaw as string) ?? ((config.daysOfMonth as number[]) || []).join(", ")}
                 onChange={(e) => {
-                  // Permitir digitação livre, transformar em array de num ao salvar
+                  // Guarda o texto digitado e a lista de dias na MESMA gravação: separadas, o texto se perdia
+                  // e não dava para digitar a vírgula.
                   const str = e.target.value;
-                  const arr = str.split(",").map(s => parseInt(s.trim())).filter(n => !isNaN(n));
-                  // Guardar a string digitada no state (pode criar um config "raw") ou array direto
-                  updateConfig("daysOfMonthRaw", str); 
-                  updateConfig("daysOfMonth", arr);
+                  const arr = str.split(",").map(s => parseInt(s.trim(), 10)).filter(n => n >= 1 && n <= 31);
+                  onChange({ ...config, daysOfMonthRaw: str, daysOfMonth: Array.from(new Set(arr)) });
                 }}
               />
               <p className="text-[10px] text-slate-500">

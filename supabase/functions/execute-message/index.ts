@@ -3,6 +3,12 @@ import { sendWhatsAppMessage } from "../_shared/whatsapp-client.ts";
 import { logNodeExecution } from "../_shared/workflow-execution-log.ts";
 import { runBulkDispatch, type BulkDispatchResult } from "../_shared/bulk-dispatch.ts";
 import { dispatchWebPushNotification } from "../_shared/push-dispatcher.ts";
+import {
+  blankUnresolvedVariables, buildWorkflowVariables, canonicalVariable, conditionConnection, conditionRuleOutput,
+  contentProblem, isEngineAction, KNOWN_VARIABLES, lookupVariable, nextConnection,
+  normalizeContentForSend, outputConnection, replaceDeep, replaceTokens, usesVariables,
+} from "../_shared/workflow-rules.ts";
+import { findWorkflowLead, loadVariableSources, runCrmAction, runFieldMapping } from "../_shared/workflow-crm.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -657,6 +663,14 @@ const evaluateExtensibleCondition = async (
           const { data: dbLeads } = await query;
           isFound = !!(dbLeads && dbLeads.length > 0);
         }
+      } else if (identifierField.startsWith("custom:")) {
+        const fieldKey = identifierField.slice("custom:".length);
+        const fieldValue = String((params.value as string) || triggerContext?.customFields?.[fieldKey] || "").trim();
+        if (fieldKey && fieldValue && companyId) {
+          const { data: dbLeads } = await supabase.from("leads").select("id")
+            .eq("company_id", companyId).contains("custom_fields", { [fieldKey]: fieldValue }).limit(1);
+          isFound = !!(dbLeads && dbLeads.length > 0);
+        }
       }
 
       return { matched: isFound, branch: isFound ? "found" : "not_found" };
@@ -794,7 +808,7 @@ const evaluateExtensibleCondition = async (
     }
 
     case "lead_has_cpf": {
-      const cpfRaw = leadData?.cpf || leadData?.custom_fields?.cpf;
+      const cpfRaw = leadData?.document || leadData?.custom_fields?.cpf;
       const cpfNorm = cleanCpf(cpfRaw);
       const hasCpf = cpfNorm.length >= 11;
       return { matched: hasCpf, branch: hasCpf ? "yes" : "no" };
@@ -822,7 +836,7 @@ const evaluateExtensibleCondition = async (
     case "lead_has_assignee": {
       const assigneeMode = (params.assigneeMode as string) || "ANY";
       const assigneeId = params.assigneeId as string;
-      const leadOwner = leadData?.crm_owner_id || leadData?.assigned_user_id || leadData?.attendant_id;
+      const leadOwner = leadData?.owner_id;
 
       let isMatched = false;
       if (assigneeMode === "ANY") {
@@ -1927,118 +1941,102 @@ Deno.serve(async (req) => {
         return curr;
       };
 
-      // Helper function to replace variables in text
-      const replaceVariables = (text: string): string => {
+      // Contexto vivo da execução: em disparos sem contexto (manual, agendado) os blocos também precisam
+      // guardar o lead criado, a resposta etc. para os blocos seguintes.
+      const runContext: any = triggerContext ?? {};
+
+      // Fluxos antigos sem empresa: usa a do fluxo ou a do dono. Antes caía numa empresa fixa no código.
+      let workflowCompanyId: string | null = typedCampaign.company_id || runContext.companyId || null;
+      if (!workflowCompanyId && effectiveSequenceId) {
+        const { data: seqCompany } = await supabase
+          .from("message_sequences").select("company_id").eq("id", effectiveSequenceId).maybeSingle();
+        workflowCompanyId = seqCompany?.company_id || null;
+      }
+      if (!workflowCompanyId && userId) {
+        const { data: ownCompany } = await supabase.from("companies").select("id").eq("owner_id", userId).limit(1);
+        workflowCompanyId = ownCompany?.[0]?.id || null;
+      }
+
+      // Valores do cadastro para as variáveis (lead, negócio, grupo, data). Recarregados depois dos blocos
+      // que mudam o cadastro.
+      let workflowVariables: Record<string, string> = buildWorkflowVariables({});
+      let variablesStale = true;
+
+      /** `dest` preenche nome e id do grupo quando o fluxo envia para vários. */
+      const replaceVariables = (text: string, dest?: { group_jid?: string; group_name?: string; isPrivate?: boolean }): string => {
         if (!text) return text;
-        let result = text;
-        if (triggerContext) {
-          const respName = triggerContext.respondentName || "";
-          const first_name = respName.split(" ")[0] || "";
+        const destVariables: Record<string, string> = dest && !dest.isPrivate && dest.group_jid
+          ? { group_id: dest.group_jid, ...(dest.group_name ? { group_name: dest.group_name } : {}) }
+          : {};
 
-          // Built-in variables (English & Portuguese aliases)
-          result = result.replace(/\{\{name\}\}/gi, respName);
-          result = result.replace(/\{name\}/gi, respName);
-          result = result.replace(/\{\{nome\}\}/gi, respName);
-          result = result.replace(/\{nome\}/gi, respName);
-          result = result.replace(/\{\{primeiro_nome\}\}/gi, first_name);
-          result = result.replace(/\{primeiro_nome\}/gi, first_name);
-          result = result.replace(/\{\{first_name\}\}/gi, first_name);
-          result = result.replace(/\{first_name\}/gi, first_name);
-          result = result.replace(/\{\{phone\}\}/gi, triggerContext.respondentPhone || "");
-          result = result.replace(/\{phone\}/gi, triggerContext.respondentPhone || "");
-          result = result.replace(/\{\{telefone\}\}/gi, triggerContext.respondentPhone || "");
-          result = result.replace(/\{telefone\}/gi, triggerContext.respondentPhone || "");
-          result = result.replace(/\{\{celular\}\}/gi, triggerContext.respondentPhone || "");
-          result = result.replace(/\{celular\}/gi, triggerContext.respondentPhone || "");
-          result = result.replace(/\{\{option\}\}/gi, triggerContext.pollOptionText || "");
-          result = result.replace(/\{option\}/gi, triggerContext.pollOptionText || "");
-          result = result.replace(/\{\{opcao\}\}/gi, triggerContext.pollOptionText || "");
-          result = result.replace(/\{opcao\}/gi, triggerContext.pollOptionText || "");
-
-          // User response from previous user_input / question
-          const userResp = triggerContext.userResponse || "";
-          result = result.replace(/\{\{userResponse\}\}/gi, userResp);
-          result = result.replace(/\{userResponse\}/gi, userResp);
-          result = result.replace(/\{\{user_response\}\}/gi, userResp);
-          result = result.replace(/\{user_response\}/gi, userResp);
-          result = result.replace(/\{\{resposta\}\}/gi, userResp);
-          result = result.replace(/\{resposta\}/gi, userResp);
-
-          // Email
-          const emailVal = triggerContext.email || (triggerContext.customFields?.email as string) || (triggerContext.customFields?.["e-mail"] as string) || "";
-          result = result.replace(/\{\{email\}\}/gi, emailVal);
-          result = result.replace(/\{email\}/gi, emailVal);
-          result = result.replace(/\{\{e-mail\}\}/gi, emailVal);
-          result = result.replace(/\{e-mail\}/gi, emailVal);
-
-          // Document / CPF / CNPJ
-          const docVal = triggerContext.document || (triggerContext.customFields?.document as string) || (triggerContext.customFields?.cpf as string) || (triggerContext.customFields?.cnpj as string) || "";
-          result = result.replace(/\{\{document\}\}/gi, docVal);
-          result = result.replace(/\{document\}/gi, docVal);
-          result = result.replace(/\{\{documento\}\}/gi, docVal);
-          result = result.replace(/\{documento\}/gi, docVal);
-          result = result.replace(/\{\{cpf\}\}/gi, docVal);
-          result = result.replace(/\{cpf\}/gi, docVal);
-          result = result.replace(/\{\{cnpj\}\}/gi, docVal);
-          result = result.replace(/\{cnpj\}/gi, docVal);
-
-          // Company
-          const compVal = triggerContext.company_name || (triggerContext.customFields?.company_name as string) || (triggerContext.customFields?.empresa as string) || "";
-          result = result.replace(/\{\{company_name\}\}/gi, compVal);
-          result = result.replace(/\{company_name\}/gi, compVal);
-          result = result.replace(/\{\{empresa\}\}/gi, compVal);
-          result = result.replace(/\{empresa\}/gi, compVal);
-          
-          // Custom fields from triggerContext
-          if (triggerContext.customFields) {
-            for (const [key, value] of Object.entries(triggerContext.customFields)) {
-              const strVal = value !== undefined && value !== null ? (typeof value === 'object' ? JSON.stringify(value) : String(value)) : "";
-              const regex = new RegExp(`\\{\\{${escapeRegExp(key)}\\}\\}`, "gi");
-              result = result.replace(regex, strVal);
-              const regexSingle = new RegExp(`\\{${escapeRegExp(key)}\\}`, "gi");
-              result = result.replace(regexSingle, strVal);
+        const findDeepVal = (obj: any, targetKey: string): any => {
+          if (!obj || typeof obj !== "object") return undefined;
+          if (obj[targetKey] !== undefined) return obj[targetKey];
+          for (const k of Object.keys(obj)) {
+            if (typeof obj[k] === "object" && obj[k] !== null) {
+              const f = findDeepVal(obj[k], targetKey);
+              if (f !== undefined) return f;
             }
           }
+          return undefined;
+        };
 
-          // Direct payload / webhook resolution (e.g. {{body.nome}}, {{data.user}}, {{webhook.body.id}}, {{user}}, {{mac_key}})
-          const payloadObj = triggerContext.webhookPayload || (triggerContext as any).payload || triggerContext;
-          if (payloadObj && typeof payloadObj === "object") {
-            const findDeepVal = (obj: any, targetKey: string): any => {
-              if (!obj || typeof obj !== "object") return undefined;
-              if (obj[targetKey] !== undefined) return obj[targetKey];
-              for (const k of Object.keys(obj)) {
-                if (typeof obj[k] === "object" && obj[k] !== null) {
-                  const f = findDeepVal(obj[k], targetKey);
-                  if (f !== undefined) return f;
-                }
-              }
-              return undefined;
-            };
+        // Dados do webhook (ex.: {{body.nome}}, {{data.user}}, {{mac_key}})
+        const payloadObj = runContext.webhookPayload || runContext.payload || runContext;
+        const resolvePayload = (rawKey: string): any => {
+          const key = rawKey.trim();
+          const lastKey = key.split(".").pop() || key;
+          return getNestedProp(payloadObj, key)
+            ?? getNestedProp(payloadObj, key.replace(/^webhook\./, ""))
+            ?? getNestedProp(payloadObj.body || payloadObj, key.replace(/^body\./, ""))
+            ?? getNestedProp(payloadObj.data || payloadObj, key.replace(/^data\./, ""))
+            ?? getNestedProp(payloadObj, key.replace(/^body\.data\./, ""))
+            ?? getNestedProp(payloadObj, key.replace(/^body\.data\.reseller\./, ""))
+            ?? getNestedProp(runContext.customFields, key)
+            ?? getNestedProp(runContext, key)
+            ?? findDeepVal(payloadObj, lastKey);
+        };
 
-            const resolveVal = (rawKey: string): any => {
-              const key = rawKey.trim();
-              const lastKey = key.split(".").pop() || key;
-              return getNestedProp(payloadObj, key) 
-                ?? getNestedProp(payloadObj, key.replace(/^webhook\./, ''))
-                ?? getNestedProp(payloadObj.body || payloadObj, key.replace(/^body\./, ''))
-                ?? getNestedProp(payloadObj.data || payloadObj, key.replace(/^data\./, ''))
-                ?? getNestedProp(payloadObj, key.replace(/^body\.data\./, ''))
-                ?? getNestedProp(payloadObj, key.replace(/^body\.data\.reseller\./, ""))
-                ?? getNestedProp(triggerContext.customFields, key)
-                ?? findDeepVal(payloadObj, lastKey);
-            };
+        const replaced = replaceTokens(text, (key) => {
+          const known = lookupVariable(key, runContext, { ...workflowVariables, ...destVariables });
+          if (known !== undefined) return known;
+          // Sem webhook, a busca profunda acharia um "name" qualquer do contexto (da instância, do grupo...).
+          if (KNOWN_VARIABLES.includes(canonicalVariable(key)) && payloadObj === runContext) return undefined;
+          const value = resolvePayload(key);
+          if (value === undefined || value === null) return undefined;
+          return typeof value === "object" ? JSON.stringify(value) : String(value);
+        });
+        return blankUnresolvedVariables(replaced);
+      };
 
-            result = result.replace(/\{\{([^{}]+)\}\}/g, (match, rawKey) => {
-              const val = resolveVal(rawKey);
-              return val !== undefined && val !== null ? (typeof val === 'object' ? JSON.stringify(val) : String(val)) : match;
-            });
-            result = result.replace(/\{([^{}]+)\}/g, (match, rawKey) => {
-              const val = resolveVal(rawKey);
-              return val !== undefined && val !== null ? (typeof val === 'object' ? JSON.stringify(val) : String(val)) : match;
-            });
-          }
+      const refreshVariables = async () => {
+        const groupJid = destinations.length === 1 && !destinations[0].isPrivate ? destinations[0].group_jid : null;
+        try {
+          const sources = await loadVariableSources(supabase, {
+            companyId: workflowCompanyId,
+            leadId: runContext.leadId || runContext.contactId || null,
+            phone: runContext.respondentPhone || runContext.contactPhone || (destinations[0]?.isPrivate ? destinations[0].group_jid : null),
+            dealId: runContext.dealId || null,
+            groupJid,
+          });
+          workflowVariables = buildWorkflowVariables({ ...sources, workflowName: typedCampaign.name });
+        } catch (varsErr) {
+          console.warn("[ExecuteMessage] Não foi possível carregar as variáveis do cadastro:", varsErr);
+          workflowVariables = buildWorkflowVariables({ workflowName: typedCampaign.name });
         }
-        return result;
+        variablesStale = false;
+      };
+
+      /**
+       * Item da tela pronto para envio num destino: variáveis trocadas em todos os campos (botões, opções,
+       * contato, local...) e nomes de campo traduzidos para os que o envio lê.
+       */
+      const prepareContent = (type: string, raw: Record<string, unknown>, dest?: any) => {
+        const replaced = replaceDeep(raw, (text) => replaceVariables(text, dest)) as Record<string, unknown>;
+        const normalized = normalizeContentForSend(type, replaced);
+        const config = formatNodeConfig(normalized.config, normalized.type);
+        config.mention_all = Boolean(raw.mention_all ?? raw.mentionAll ?? false);
+        return { type: normalized.type, config, problem: contentProblem(normalized.type, config) };
       };
 
       // Determine destinations based on whether workflow is in group mode or individual mode
@@ -2243,6 +2241,25 @@ Deno.serve(async (req) => {
               };
             }
           }
+          // Quem retoma manda só parte do contexto (o tempo esgotado perdia os dados do webhook e os campos
+          // já preenchidos): completa com o que foi guardado na pausa.
+          const savedContext = savedExecutionRecord?.trigger_context || savedExecutionRecord?.trigger_payload;
+          if (savedContext && typeof savedContext === "object") {
+            const pauseOnly = new Set([
+              "resumeContentNodeId", "resumeSubIndex", "resumeNodeId", "waitingNodeId", "timeoutNodeId", "waitingType",
+              "timeoutMs", "expiresAt", "delayNodeId", "delayFormatted", "delayDurationMs", "resumedFromPoll",
+              "resumedFromUserInput", "resumedAsTimeout", "callResult", "actionId", "actionOutput", "uraResult",
+              "manually_paused", "original_resume_at",
+            ]);
+            for (const [key, value] of Object.entries(savedContext)) {
+              if (!pauseOnly.has(key) && (runContext[key] === undefined || runContext[key] === null || runContext[key] === "")) {
+                runContext[key] = value;
+              }
+            }
+            if (savedContext.customFields) {
+              runContext.customFields = { ...savedContext.customFields, ...(runContext.customFields || {}) };
+            }
+          }
           if (savedExecutionRecord?.destinations && Array.isArray(savedExecutionRecord.destinations) && savedExecutionRecord.destinations.length > 0) {
             // Prioridade absoluta: restaurar os destinos gravados no estado pausado da execução
             destinations = savedExecutionRecord.destinations;
@@ -2308,8 +2325,8 @@ Deno.serve(async (req) => {
       let stopReason: "cancelled" | "error" | null = null;
       let stopMessage: string | null = null;
       let activeInstanceId = instance.id; // local state tracker for active channel selector
-      const defaultInstance = instance;
-      const defaultInstanceId = instance?.id;
+      let defaultInstance = instance;
+      let defaultInstanceId = instance?.id;
 
       // Resume by node id when available (graph resume or poll resume), otherwise start at the first node in order
       let currentNodeId: string | null =
@@ -2317,7 +2334,7 @@ Deno.serve(async (req) => {
           ? triggerContext.resumeNodeId
           : (isResumedExecution && startFromNodeId)
           ? startFromNodeId
-          : (sortedNodes[0]?.id ?? null);
+          : ((sortedNodes.find((n) => ["trigger", "start", "inicio"].includes(n.node_type)) ?? sortedNodes[0])?.id ?? null);
 
       // Workflow execution history: one row per real run, reused across pause/resume
       // (via the same executionId) so a single logical run — even one spanning a
@@ -2338,7 +2355,7 @@ Deno.serve(async (req) => {
 
       // Trava de início (30 s) por fluxo + lead: dois eventos chegando juntos passavam ambos pela
       // checagem abaixo (consulta e depois insere) e o lead recebia o fluxo em dobro.
-      if (effectiveSequenceId && (effectiveLeadId || cleanTriggerPhone) && !isResumedExecution && !isManualNodeExecution && !triggerContext?.isTest) {
+      if (effectiveSequenceId && (effectiveLeadId || cleanTriggerPhone) && !isResumedExecution && !triggerContext?.resumedFromPoll && !isManualNodeExecution && !triggerContext?.isTest) {
         const lockKey = `${effectiveSequenceId}:${effectiveLeadId || cleanTriggerPhone}`;
         try {
           await supabase.from("workflow_start_locks")
@@ -2398,7 +2415,8 @@ Deno.serve(async (req) => {
               // Devemos abortar este disparo concorrente imediatamente com 200 OK para que apenas a primeira execução execute e envie mensagens!
               const recentThreshold = new Date(Date.now() - 30000).toISOString();
               const concurrentExec = activeList.find(e => e.created_at && e.created_at >= recentThreshold);
-              if (concurrentExec) {
+              // Voto de enquete não é início duplicado: quem votava nos primeiros 30 s ficava sem resposta.
+              if (concurrentExec && !triggerContext?.resumedFromPoll) {
                 console.log(`[ExecuteMessage] ⚠️ Execução concorrente duplicada detectada: sequência ${effectiveSequenceId} já iniciada em ${concurrentExec.created_at} (id: ${concurrentExec.id}) para o lead ${effectiveLeadId || cleanTriggerPhone}. Abortando execução duplicada.`);
                 return new Response(JSON.stringify({ 
                   success: true, 
@@ -2479,6 +2497,8 @@ Deno.serve(async (req) => {
             );
           }
           await supabase.from("workflow_executions").update({ status: "running", updated_at: new Date().toISOString() }).eq("id", workflowExecutionId);
+          // Sai de "pausada": senão o agendador seguiria também pelo caminho de "sem resposta".
+          await supabase.from("sequence_executions").update({ status: "running", updated_at: new Date().toISOString() }).eq("id", workflowExecutionId);
         } else {
           const { data: newExecution, error: newExecutionError } = await supabase
             .from("workflow_executions")
@@ -2500,6 +2520,55 @@ Deno.serve(async (req) => {
       } catch (err) {
         console.error("[ExecuteMessage] Failed to create/resume workflow_executions row (non-fatal):", err);
       }
+
+      const nextOf = (nodeId: string) => nextConnection(connections, nodeId);
+      const errorOf = (nodeId: string) => outputConnection(connections, nodeId, "error");
+      /** Conta a falha e guarda a primeira mensagem para o resumo da execução. */
+      const failNode = (message: string) => {
+        nodesFailed++;
+        if (!firstNodeError) firstNodeError = message;
+      };
+      /** Contato sobre o qual as ações de CRM agem. */
+      const crmTarget = () => {
+        const privateDest = activeDestinations.find((d) => d.isPrivate);
+        return {
+          companyId: workflowCompanyId,
+          userId: typedCampaign.user_id || userId,
+          leadId: runContext.leadId || runContext.contactId || null,
+          phone: runContext.respondentPhone || runContext.contactPhone || privateDest?.group_jid?.split("@")[0] || null,
+          name: runContext.respondentName || null,
+          dealId: runContext.dealId || null,
+          respondentJid: runContext.respondentJid || null,
+          defaultSource: runContext.groupJid ? `Grupo: ${runContext.groupJid}` : "Workflow",
+        };
+      };
+      const dispatchDealEvents = (events: Array<any>) => {
+        for (const event of events) {
+          dispatchDealWorkflows(supabase, supabaseUrl, supabaseServiceKey, { ...event, companyId: workflowCompanyId });
+        }
+      };
+      /**
+       * Grava a pausa. A chave é o id da execução: o conflito antigo (user_id, sequence_id) não existe no
+       * banco, então nenhuma pausa por pergunta, enquete, ligação ou URA era salva.
+       */
+      const savePause = async (fields: Record<string, unknown>) => {
+        const { error: pauseError } = await supabase.from("sequence_executions").upsert({
+          id: workflowExecutionId,
+          user_id: userId || typedCampaign.user_id,
+          campaign_id: effectiveCampaignId,
+          sequence_id: effectiveSequenceId,
+          message_id: typedMessage?.id || null,
+          nodes_data: sortedNodes,
+          destinations: activeDestinations,
+          status: "paused",
+          resume_at: null,
+          nodes_processed: nodesProcessed + 1,
+          nodes_failed: nodesFailed,
+          updated_at: new Date().toISOString(),
+          ...fields,
+        }, { onConflict: "id" });
+        if (pauseError) console.error("[ExecuteMessage] Falha ao gravar a pausa da execução:", pauseError);
+      };
 
       while (currentNodeId) {
         let node = sortedNodes.find(n => n.id === currentNodeId);
@@ -2607,6 +2676,9 @@ Deno.serve(async (req) => {
         console.log(`[ExecuteMessage] Processing node: ${node.id} (${node.node_type})`);
         const nodeStartedAt = new Date();
         const initialNodesFailed = nodesFailed;
+        if (variablesStale && usesVariables(node.config)) {
+          await refreshVariables();
+        }
 
         // Check if node overrides the WhatsApp instance
         const nodeInstanceIds = node.config?.instanceIds as string[] | undefined;
@@ -2666,7 +2738,7 @@ Deno.serve(async (req) => {
           
           if (!nextConn) {
             // Priority 2: Match any connection (fallback)
-            nextConn = connections.find(c => c.source_node_id === node.id);
+            nextConn = nextOf(node.id);
           }
           
           currentNodeId = nextConn ? nextConn.target_node_id : null;
@@ -2677,16 +2749,30 @@ Deno.serve(async (req) => {
         // ============= CHANNEL SELECTOR NODES =============
         if (node.node_type === "channel_select") {
           const selectedInstanceId = node.config.instanceId as string;
-          if (selectedInstanceId) {
-            activeInstanceId = selectedInstanceId;
-            console.log(`[ExecuteMessage] Channel selector: switching to instance ${activeInstanceId}`);
+          let channelError: string | null = null;
+          if (selectedInstanceId && selectedInstanceId !== "default") {
+            const { data: selectedInst } = await supabase
+              .from("instances")
+              .select("id, name, phone, provider, external_instance_id, external_instance_token, status")
+              .eq("id", selectedInstanceId)
+              .maybeSingle();
+            if (selectedInst?.status === "connected") {
+              // Vira a conexão padrão dos próximos blocos (antes o bloco seguinte voltava para a original).
+              instance = selectedInst as any;
+              activeInstanceId = selectedInst.id;
+              defaultInstance = instance;
+              defaultInstanceId = selectedInst.id;
+            } else {
+              channelError = selectedInst ? `A conexão "${selectedInst.name}" está desconectada.` : "A conexão escolhida não existe mais.";
+              failNode(channelError);
+            }
           }
           await logNodeExecution(supabase, {
             executionId: workflowExecutionId, userId, nodeId: node.id, nodeType: node.node_type,
-            status: "success", startedAt: nodeStartedAt,
+            status: channelError ? "error" : "success", error: channelError, startedAt: nodeStartedAt,
             input: node.config, output: { switchedToInstanceId: selectedInstanceId || null },
           });
-          const nextConn = connections.find(c => c.source_node_id === node.id);
+          const nextConn = nextOf(node.id);
           currentNodeId = nextConn ? nextConn.target_node_id : null;
           nodesProcessed++;
           continue;
@@ -2716,6 +2802,8 @@ Deno.serve(async (req) => {
             node.node_type === "move_deal_stage" ||
             node.node_type === "create_deal" ||
             node.node_type === "deal_create" ||
+            isEngineAction(node.node_type) ||
+            isEngineAction(node.config?.actionType as string) ||
             node.config?.category === "deal" ||
             node.config?.category === "lead"
           )
@@ -2735,379 +2823,36 @@ Deno.serve(async (req) => {
               ? "move_deal_stage"
               : (node.node_type === "create_deal" || node.node_type === "deal_create")
               ? "create_deal"
+              : isEngineAction(node.node_type)
+              ? node.node_type
               : node.config?.category === "deal"
               ? ((node.config.parameters as any)?.stageId && !(node.config.parameters as any)?.title ? "move_deal_stage" : "create_deal")
               : "create_lead");
           const params = (node.config.parameters as Record<string, any>) || node.config;
-          const companyId = typedCampaign.company_id || triggerContext?.companyId || "dcb34e9a-1510-4137-aecd-cec0c6d548c4";
-          const affectedLeadIds: string[] = [];
-          const affectedDealIds: string[] = [];
-
-          for (const dest of activeDestinations) {
-            const rawPhone = triggerContext?.respondentPhone || (dest.isPrivate ? dest.group_jid.split("@")[0] : "");
-            const phoneClean = rawPhone ? rawPhone.replace(/\D/g, "") : dest.group_jid.split("@")[0].replace(/\D/g, "");
-            const { data: leadData } = await supabase
-              .from("leads")
-              .select("*")
-              .eq("company_id", companyId)
-              .eq("phone", phoneClean)
-              .maybeSingle();
-
-            const resolveVariables = (str?: string, ctx?: any, lead?: any): string => {
-              if (!str) return "";
-              let res = String(str);
-              const name = lead?.name || ctx?.respondentName || ctx?.contactName || "";
-              const phone = lead?.phone || ctx?.respondentPhone || ctx?.contactPhone || ctx?.phone || "";
-              const email = lead?.email || ctx?.email || "";
-              const cpf = lead?.cpf || lead?.document || ctx?.cpf || "";
-
-              res = res.replace(/\{\{name\}\}/g, name);
-              res = res.replace(/\{\{phone\}\}/g, phone);
-              res = res.replace(/\{\{email\}\}/g, email);
-              res = res.replace(/\{\{cpf\}\}/g, cpf);
-
-              if (ctx?.customFields && typeof ctx.customFields === "object") {
-                for (const [key, value] of Object.entries(ctx.customFields)) {
-                  const regex = new RegExp(`\\{\\{${escapeRegExp(key)}\\}\\}`, "g");
-                  res = res.replace(regex, String(value || ""));
-                }
-              }
-              return res;
-            };
-
-            if (actionType === "create_lead") {
-              const rawName = (params.name as string) || (triggerContext?.respondentName as string) || null;
-              const rawPhone = (params.phone as string) || (triggerContext?.respondentPhone as string) || phoneClean;
-
-              const resolvedName = rawName ? (resolveVariables(rawName, triggerContext, leadData) || null) : null;
-              const resolvedPhone = cleanPhone(resolveVariables(rawPhone, triggerContext, leadData) || phoneClean);
-              const resolvedEmail = resolveVariables(params.email as string, triggerContext, leadData) || null;
-              const resolvedCpf = cleanCpf(resolveVariables(params.cpf as string, triggerContext, leadData) || "");
-              const resolvedSource = resolveVariables(params.source as string, triggerContext, leadData) || (triggerContext?.groupJid ? `Grupo: ${triggerContext.groupJid}` : "Workflow Action");
-              const resolvedCompanyName = resolveVariables(params.companyName as string, triggerContext, leadData) || null;
-              const tags = Array.isArray(params.tags) ? params.tags : [];
-              const targetUserId = typedCampaign?.user_id || triggerContext?.userId || null;
-
-              // Validar se o telefone é real e descartar LIDs internos do WhatsApp (14 a 16 dígitos)
-              const isLidOrInvalidPhone =
-                (triggerContext?.respondentJid && triggerContext.respondentJid.includes("@lid")) ||
-                resolvedPhone.length < 10 ||
-                resolvedPhone.length > 13;
-
-              if (resolvedPhone && !isLidOrInvalidPhone) {
-                let existingLeadQuery = supabase
-                  .from("leads")
-                  .select("id, name, company_id, tags")
-                  .order("created_at", { ascending: false })
-                  .limit(1);
-
-                const suffix = resolvedPhone.slice(-8);
-                if (suffix.length >= 8) {
-                  existingLeadQuery = existingLeadQuery.or(`phone.eq.${resolvedPhone},phone.ilike.%${suffix}`);
-                } else {
-                  existingLeadQuery = existingLeadQuery.eq("phone", resolvedPhone);
-                }
-
-                const { data: existingLeads } = await existingLeadQuery;
-                const existing = existingLeads?.[0];
-
-                if (!existing) {
-                  const { data: created, error: createError } = await supabase
-                    .from("leads")
-                    .insert({
-                      company_id: companyId,
-                      user_id: targetUserId,
-                      name: resolvedName,
-                      phone: resolvedPhone,
-                      email: resolvedEmail,
-                      document: resolvedCpf || null,
-                      source_name: resolvedSource,
-                      company_name: resolvedCompanyName,
-                      tags,
-                    })
-                    .select("*")
-                    .maybeSingle();
-
-                  if (created) {
-                    affectedLeadIds.push(created.id);
-                    console.log(`[ExecuteMessage] 🆕 Lead ${created.id} created via Action Node for phone ${resolvedPhone}`);
-                  } else if (createError) {
-                    console.error(`[ExecuteMessage] Error creating lead for phone ${resolvedPhone}:`, createError);
-                  }
-                } else {
-                  affectedLeadIds.push(existing.id);
-                  const updates: Record<string, any> = {};
-                  if (!existing.company_id && companyId) updates.company_id = companyId;
-                  if ((!existing.name || existing.name === resolvedPhone) && resolvedName && resolvedName !== resolvedPhone) {
-                    updates.name = resolvedName;
-                  }
-                  if (tags.length > 0) {
-                    const currentTags = existing.tags || [];
-                    updates.tags = Array.from(new Set([...currentTags, ...tags]));
-                  }
-                  if (Object.keys(updates).length > 0) {
-                    await supabase.from("leads").update(updates).eq("id", existing.id);
-                  }
-                  console.log(`[ExecuteMessage] Lead ${existing.id} already exists for phone ${resolvedPhone}`);
-                }
-              }
-            } else if (leadData || triggerContext?.leadId || phoneClean) {
-              if (leadData) affectedLeadIds.push(leadData.id);
-
-              if (actionType === "delete_lead") {
-                if (params.confirmed !== false && leadData) {
-                  await supabase.from("leads").delete().eq("id", leadData.id);
-                  console.log(`[ExecuteMessage] 🗑️ Lead ${leadData.id} deleted`);
-                }
-              } else if (actionType === "add_lead_tags") {
-                if (leadData) {
-                  const newTagsToAppend = Array.isArray(params.tags) ? params.tags : (params.tag ? [params.tag] : []);
-                  const currentTags = leadData.tags || [];
-                  const merged = Array.from(new Set([...currentTags, ...newTagsToAppend]));
-                  await supabase.from("leads").update({ tags: merged }).eq("id", leadData.id);
-                  console.log(`[ExecuteMessage] Tags ${newTagsToAppend.join(", ")} added to lead ${leadData.id}`);
-                }
-              } else if (actionType === "remove_lead_tags") {
-                if (leadData) {
-                  const tagsToRemove = Array.isArray(params.tags) ? params.tags : (params.tag ? [params.tag] : []);
-                  const currentTags = leadData.tags || [];
-                  const filtered = currentTags.filter((t: string) => !tagsToRemove.includes(t));
-                  await supabase.from("leads").update({ tags: filtered }).eq("id", leadData.id);
-                  console.log(`[ExecuteMessage] Tags ${tagsToRemove.join(", ")} removed from lead ${leadData.id}`);
-                }
-              } else if (actionType === "add_lead_comment") {
-                if (leadData) {
-                  const comment = params.comment || "";
-                  if (comment) {
-                    await supabase.from("lead_notes").insert({
-                      company_id: companyId,
-                      lead_id: leadData.id,
-                      content: comment,
-                    });
-                    console.log(`[ExecuteMessage] Comment added to lead ${leadData.id}`);
-                  }
-                }
-              } else if (actionType === "transfer_lead_assignee") {
-                if (leadData) {
-                  const assigneeId = params.assigneeId;
-                  if (assigneeId) {
-                    await supabase.from("leads").update({ owner_id: assigneeId }).eq("id", leadData.id);
-                    console.log(`[ExecuteMessage] Lead ${leadData.id} transferred to ${assigneeId}`);
-                  }
-                }
-              } else if (actionType === "remove_lead_assignee") {
-                if (leadData) {
-                  await supabase.from("leads").update({ owner_id: null }).eq("id", leadData.id);
-                  console.log(`[ExecuteMessage] Assignee removed from lead ${leadData.id}`);
-                }
-              } else if (actionType === "create_deal") {
-                const pipelineId = params.pipelineId;
-                const stageId = params.stageId;
-                let targetLeadId = leadData?.id || triggerContext?.leadId || null;
-                const effectiveCompanyId = companyId || triggerContext?.companyId || "dcb34e9a-1510-4137-aecd-cec0c6d548c4";
-
-                const isDealLid =
-                  (triggerContext?.respondentJid && triggerContext.respondentJid.includes("@lid")) ||
-                  (phoneClean && (phoneClean.length < 10 || phoneClean.length > 13));
-
-                if (!targetLeadId && phoneClean && !isDealLid) {
-                  const { data: existingLead } = await supabase
-                    .from("leads")
-                    .select("id")
-                    .eq("company_id", effectiveCompanyId)
-                    .eq("phone", phoneClean)
-                    .maybeSingle();
-
-                  if (existingLead) {
-                    targetLeadId = existingLead.id;
-                  } else {
-                    const suffix = phoneClean.slice(-8);
-                    if (suffix.length >= 8) {
-                      const { data: flexLeads } = await supabase
-                        .from("leads")
-                        .select("id")
-                        .eq("company_id", effectiveCompanyId)
-                        .ilike("phone", `%${suffix}`)
-                        .limit(1);
-                      if (flexLeads && flexLeads.length > 0) {
-                        targetLeadId = flexLeads[0].id;
-                      }
-                    }
-                  }
-
-                  if (!targetLeadId && !isDealLid) {
-                    const leadName = triggerContext?.respondentName || null;
-                    const { data: newLead } = await supabase
-                      .from("leads")
-                      .insert({
-                        company_id: effectiveCompanyId,
-                        name: leadName,
-                        phone: phoneClean,
-                        source_name: "Criar Negócio (Workflow)",
-                      })
-                      .select("id")
-                      .single();
-
-                    if (newLead) {
-                      targetLeadId = newLead.id;
-                    }
-                  }
-                }
-
-                if (pipelineId && stageId && targetLeadId && !isDealLid) {
-                  // Check if an open deal already exists for this lead in this pipeline
-                  const { data: existingDeals } = await supabase
-                    .from("deals")
-                    .select("id")
-                    .eq("company_id", effectiveCompanyId)
-                    .eq("lead_id", targetLeadId)
-                    .eq("pipeline_id", pipelineId)
-                    .limit(1);
-
-                  if (existingDeals && existingDeals.length > 0) {
-                    affectedDealIds.push(existingDeals[0].id);
-                    console.log(`[ExecuteMessage] ℹ️ Deal ${existingDeals[0].id} already exists for lead ${targetLeadId} in pipeline ${pipelineId}`);
-                  } else {
-                    const dealTitle = (params.title && params.title.trim() !== "") ? params.title : `Negócio - ${leadData?.name || triggerContext?.respondentName || phoneClean}`;
-                    const dealValue = Number(params.value) || 0;
-                    const assigneeId = params.assigneeId || leadData?.owner_id || null;
-
-                    const { data: createdDeal, error: dealErr } = await supabase
-                      .from("deals")
-                      .insert({
-                        company_id: effectiveCompanyId,
-                        lead_id: targetLeadId,
-                        pipeline_id: pipelineId,
-                        stage_id: stageId,
-                        title: dealTitle,
-                        value: dealValue,
-                        owner_id: assigneeId || null,
-                        status: "open",
-                      })
-                      .select()
-                      .single();
-
-                    if (createdDeal) {
-                      affectedDealIds.push(createdDeal.id);
-                      console.log(`[ExecuteMessage] 💼 Deal ${createdDeal.id} created for lead ${targetLeadId} in pipeline ${pipelineId}`);
-                      // Auto-dispatch downstream workflows listening to pipeline_changed
-                      dispatchDealWorkflows(supabase, supabaseUrl, supabaseServiceKey, {
-                        dealId: createdDeal.id,
-                        pipelineId: pipelineId,
-                        stageId: stageId,
-                        leadId: targetLeadId,
-                        leadName: leadData?.name || triggerContext?.respondentName,
-                        leadPhone: phoneClean || leadData?.phone,
-                        companyId: effectiveCompanyId,
-                      });
-                    } else if (dealErr) {
-                      console.error(`[ExecuteMessage] ❌ Error creating deal:`, dealErr);
-                    }
-                  }
-                }
-              } else if (actionType === "move_deal_stage") {
-                const targetStageId = params.stageId || params.stage_id;
-                const targetPipelineId = params.pipelineId;
-                const unifyDeals = params.unify_deals !== false;
-                let targetLeadId = leadData?.id || triggerContext?.leadId || null;
-
-                if (!targetLeadId && phoneClean) {
-                  const { data: existingLead } = await supabase
-                    .from("leads")
-                    .select("id")
-                    .eq("company_id", companyId)
-                    .eq("phone", phoneClean)
-                    .maybeSingle();
-                  if (existingLead) targetLeadId = existingLead.id;
-                }
-
-                if (targetLeadId && targetStageId) {
-                  // Buscar todos os negócios abertos do lead, ordenados pelo MAIS ANTIGO primeiro (created_at ASC)
-                  const { data: allDeals } = await supabase
-                    .from("deals")
-                    .select("id, pipeline_id, created_at")
-                    .eq("company_id", companyId)
-                    .eq("lead_id", targetLeadId)
-                    .eq("status", "open")
-                    .order("created_at", { ascending: true });
-
-                  if (allDeals && allDeals.length > 0) {
-                    const oldestDeal = allDeals[0]; // Mantém o negócio original mais antigo
-                    const duplicateDeals = allDeals.slice(1); // Negócios mais novos/recentes a excluir
-
-                    const updatePayload: Record<string, any> = { stage_id: targetStageId };
-                    if (targetPipelineId) updatePayload.pipeline_id = targetPipelineId;
-                    await supabase.from("deals").update(updatePayload).eq("id", oldestDeal.id);
-                    affectedDealIds.push(oldestDeal.id);
-                    console.log(`[ExecuteMessage] 🔄 Deal mais antigo ${oldestDeal.id} movido para etapa ${targetStageId}`);
-
-                    // Se unificação estiver ativa e houver múltiplos negócios abertos, exclui os mais recentes
-                    if (unifyDeals && duplicateDeals.length > 0) {
-                      const dupIds = duplicateDeals.map((d: any) => d.id);
-                      await supabase.from("deals").delete().in("id", dupIds);
-                      console.log(`[ExecuteMessage] 🗑️ Unificação: excluídos ${dupIds.length} negócios mais recentes duplicados:`, dupIds);
-                    }
-
-                    // Auto-dispatch downstream workflows listening to pipeline_changed
-                    dispatchDealWorkflows(supabase, supabaseUrl, supabaseServiceKey, {
-                      dealId: oldestDeal.id,
-                      pipelineId: targetPipelineId || oldestDeal.pipeline_id,
-                      stageId: targetStageId,
-                      leadId: targetLeadId,
-                      leadName: leadData?.name || triggerContext?.respondentName,
-                      leadPhone: phoneClean || leadData?.phone,
-                      companyId: companyId,
-                    });
-                  }
-                }
-              } else if (actionType === "win_deal") {
-                await supabase
-                  .from("deals")
-                  .update({ status: "won", won_at: new Date().toISOString() })
-                  .eq("company_id", companyId)
-                  .eq("lead_id", leadData.id)
-                  .eq("status", "open");
-                console.log(`[ExecuteMessage] Deals won for lead ${leadData.id}`);
-              } else if (actionType === "lose_deal") {
-                await supabase
-                  .from("deals")
-                  .update({ status: "lost", lost_at: new Date().toISOString() })
-                  .eq("company_id", companyId)
-                  .eq("lead_id", leadData.id)
-                  .eq("status", "open");
-                console.log(`[ExecuteMessage] Deals lost for lead ${leadData.id}`);
-              } else if (actionType === "restore_deal") {
-                await supabase
-                  .from("deals")
-                  .update({ status: "open", won_at: null, lost_at: null })
-                  .eq("company_id", companyId)
-                  .eq("lead_id", leadData.id);
-                console.log(`[ExecuteMessage] Deals restored for lead ${leadData.id}`);
-              } else if (actionType === "transfer_deal_assignee") {
-                const assigneeId = params.assigneeId;
-                if (assigneeId) {
-                  await supabase.from("deals").update({ owner_id: assigneeId }).eq("company_id", companyId).eq("lead_id", leadData.id);
-                }
-              } else if (actionType === "remove_deal_assignee") {
-                await supabase.from("deals").update({ owner_id: null }).eq("company_id", companyId).eq("lead_id", leadData.id);
-              } else if (actionType === "delete_deal") {
-                if (params.confirmed !== false) {
-                  await supabase.from("deals").delete().eq("company_id", companyId).eq("lead_id", leadData.id);
-                  console.log(`[ExecuteMessage] 🗑️ Deals deleted for lead ${leadData.id}`);
-                }
-              }
-            }
+          const actionResult = await runCrmAction(supabase, actionType, params, crmTarget(), (text) => replaceVariables(text));
+          if (actionResult.leadId) runContext.leadId = actionResult.leadId;
+          else if (actionType === "delete_lead" && actionResult.status === "success") delete runContext.leadId;
+          dispatchDealEvents(actionResult.dealEvents);
+          variablesStale = true;
+          if (actionResult.status === "error") {
+            console.error(`[ExecuteMessage] ❌ Ação ${actionType} falhou: ${actionResult.message}`);
+            failNode(actionResult.message);
           }
 
           await logNodeExecution(supabase, {
             executionId: workflowExecutionId, userId, nodeId: node.id, nodeType: node.node_type,
-            status: "success", startedAt: nodeStartedAt,
+            status: actionResult.status === "error" ? "error" : "success", startedAt: nodeStartedAt,
             input: { actionType, parameters: params },
-            output: { affectedLeadIds },
+            output: {
+              message: actionResult.message,
+              skipped: actionResult.status === "skipped",
+              affectedLeadIds: actionResult.leadId ? [actionResult.leadId] : [],
+              affectedDealIds: actionResult.dealIds,
+            },
+            error: actionResult.status === "error" ? actionResult.message : null,
           });
 
-          const nextConn = connections.find(c => c.source_node_id === node.id);
-          currentNodeId = nextConn ? nextConn.target_node_id : null;
+          currentNodeId = (actionResult.status === "error" && errorOf(node.id)?.target_node_id) || nextOf(node.id)?.target_node_id || null;
           nodesProcessed++;
           continue;
         }
@@ -3148,7 +2893,7 @@ Deno.serve(async (req) => {
             error: bulkResult.status === "error" ? bulkResult.message : undefined,
           });
 
-          const nextConn = connections.find(c => c.source_node_id === node.id);
+          const nextConn = nextOf(node.id);
           currentNodeId = nextConn ? nextConn.target_node_id : null;
           nodesProcessed++;
           continue;
@@ -3171,7 +2916,8 @@ Deno.serve(async (req) => {
               input: { targetWorkflowId, targetWorkflowName },
               output: { message: "Nenhum workflow de destino configurado" },
             });
-            const nextConn = connections.find(c => c.source_node_id === node.id);
+            failNode("O bloco Ativar outro fluxo está sem fluxo de destino.");
+            const nextConn = nextOf(node.id);
             currentNodeId = nextConn ? nextConn.target_node_id : null;
             nodesProcessed++;
             continue;
@@ -3248,6 +2994,7 @@ Deno.serve(async (req) => {
             }
           }
 
+          if (!triggeredResults.some(r => r.success)) failNode(`O fluxo "${targetWorkflowName}" não iniciou: ${triggeredResults[0]?.error || "sem destino"}`);
           await logNodeExecution(supabase, {
             executionId: workflowExecutionId, userId, nodeId: node.id, nodeType: node.node_type,
             status: triggeredResults.some(r => r.success) ? "success" : "error",
@@ -3257,7 +3004,7 @@ Deno.serve(async (req) => {
           });
 
           // Segue para a próxima conexão configurada
-          const nextConn = connections.find(c => c.source_node_id === node.id);
+          const nextConn = nextOf(node.id);
           currentNodeId = nextConn ? nextConn.target_node_id : null;
           nodesProcessed++;
           continue;
@@ -3539,16 +3286,16 @@ Deno.serve(async (req) => {
             createdGroupData.success = true;
 
             // 8. Injetar as variáveis do grupo no contexto da execução para que nós seguintes e webhook response usem
-            if (triggerContext) {
-              (triggerContext as any).createdGroup = {
+            {
+              runContext.createdGroup = {
                 id: createdGroupData.groupId,
                 jid: createdGroupData.groupJid,
                 name: finalGroupName,
                 photoUrl: finalPhotoUrl,
                 inviteLink: inviteLink,
               };
-              (triggerContext as any).group = (triggerContext as any).createdGroup;
-              (triggerContext as any).n8nResponse = sendResult.details || (sendResult as any).response || groupResp || {};
+              runContext.group = runContext.createdGroup;
+              runContext.n8nResponse = sendResult.details || (sendResult as any).response || groupResp || {};
             }
 
             // Atualiza a instância ativa para este nó e seguintes
@@ -3571,9 +3318,11 @@ Deno.serve(async (req) => {
             input: { groupName: finalGroupName, photoUrl: finalPhotoUrl, phones: resolvedPhones, folderId },
             output: createdGroupData,
           });
+          if (!createdGroupData.success) failNode(createdGroupData.error || "O grupo não foi criado.");
+          variablesStale = true;
 
           // Segue para a próxima conexão configurada
-          const nextConn = connections.find(c => c.source_node_id === node.id);
+          const nextConn = nextOf(node.id);
           currentNodeId = nextConn ? nextConn.target_node_id : null;
           nodesProcessed++;
           continue;
@@ -3637,7 +3386,7 @@ Deno.serve(async (req) => {
             output: { responseBody, statusCode },
           });
 
-          const nextConn = connections.find(c => c.source_node_id === node.id);
+          const nextConn = nextOf(node.id);
           currentNodeId = nextConn ? nextConn.target_node_id : null;
           nodesProcessed++;
           continue;
@@ -3652,7 +3401,7 @@ Deno.serve(async (req) => {
           const rawTitle = (nodeConfig.title as string) || "Notificação de Workflow";
           const rawMessage = (nodeConfig.message as string) || "Um lead foi processado na automação.";
           const openChatOnClick = (nodeConfig.openChatOnClick as boolean) ?? true;
-          const companyId = typedCampaign.company_id || triggerContext?.companyId;
+          const companyId = workflowCompanyId;
 
           console.log(`[ExecuteMessage] 🔔 Executando nó de notificação para company ${companyId}, destinatário: ${recipientType}`);
 
@@ -3660,66 +3409,14 @@ Deno.serve(async (req) => {
 
           for (const dest of activeDestinations) {
             const rawPhone = triggerContext?.respondentPhone || (dest.isPrivate ? dest.group_jid.split("@")[0] : "");
-            const phoneClean = rawPhone ? rawPhone.replace(/D/g, "") : dest.group_jid.split("@")[0].replace(/D/g, "");
+            const phoneClean = rawPhone ? rawPhone.replace(/\D/g, "") : (dest.isPrivate ? dest.group_jid.split("@")[0].replace(/\D/g, "") : "");
 
             try {
-              // 1. Obter dados do lead para interpolação
-              let leadInfo: any = null;
-              if (phoneClean && companyId) {
-                const { data: leadData } = await supabase
-                  .from("leads")
-                  .select("id, name, phone, email, assigned_to, company_id, tags")
-                  .eq("company_id", companyId)
-                  .or(`phone.ilike.%${phoneClean}%,phone.eq.${phoneClean}`)
-                  .order("updated_at", { ascending: false })
-                  .limit(1)
-                  .maybeSingle();
-                leadInfo = leadData;
-              }
-
-              // Se não achou por telefone, tenta pelo leadId do context
-              if (!leadInfo && triggerContext?.leadId) {
-                const { data: leadById } = await supabase
-                  .from("leads")
-                  .select("id, name, phone, email, assigned_to, company_id, tags")
-                  .eq("id", triggerContext.leadId)
-                  .maybeSingle();
-                leadInfo = leadById;
-              }
-
-              const leadName = leadInfo?.name || triggerContext?.respondentName || dest.group_name || phoneClean || "Lead";
-              const leadPhone = leadInfo?.phone || phoneClean || "";
-              const leadEmail = leadInfo?.email || "";
-              const leadId = leadInfo?.id || triggerContext?.leadId || null;
-
-              // Buscar nome do responsável se houver
-              let responsibleName = "Não atribuído";
-              if (leadInfo?.assigned_to) {
-                const { data: prof } = await supabase
-                  .from("profiles")
-                  .select("full_name, email")
-                  .eq("id", leadInfo.assigned_to)
-                  .maybeSingle();
-                responsibleName = prof?.full_name || prof?.email || "Responsável";
-              }
-
-              // 2. Interpolar variáveis dinâmicas em título e mensagem
-              const interpolate = (tpl: string) => {
-                let res = tpl || "";
-                res = res.replace(/{{s*lead.names*}}/gi, leadName)
-                         .replace(/{{s*lead.phones*}}/gi, leadPhone)
-                         .replace(/{{s*lead.emails*}}/gi, leadEmail)
-                         .replace(/{{s*lead.responsibles*}}/gi, responsibleName)
-                         .replace(/{{s*contact.names*}}/gi, leadName)
-                         .replace(/{{s*contact.phones*}}/gi, leadPhone)
-                         .replace(/{{s*workflow.names*}}/gi, typedCampaign.name || "Workflow")
-                         .replace(/{{s*nomes*}}/gi, leadName)
-                         .replace(/{{s*telefones*}}/gi, leadPhone);
-                return res;
-              };
-
-              const finalTitle = interpolate(rawTitle);
-              const finalMessage = interpolate(rawMessage);
+              // 1. Lead e variáveis
+              const leadInfo = await findWorkflowLead(supabase, { companyId, leadId: triggerContext?.leadId, phone: phoneClean });
+              const leadId = leadInfo?.id || null;
+              const finalTitle = replaceVariables(rawTitle, dest);
+              const finalMessage = replaceVariables(rawMessage, dest);
 
               // 3. Determinar os user_ids destinatários
               let recipientUserIds: string[] = [];
@@ -3727,11 +3424,14 @@ Deno.serve(async (req) => {
               if (recipientType === "user" && targetUserId) {
                 recipientUserIds = [targetUserId];
               } else if (recipientType === "lead_owner") {
-                if (leadInfo?.assigned_to) {
-                  recipientUserIds = [leadInfo.assigned_to];
+                if (leadInfo?.owner_id) {
+                  recipientUserIds = [leadInfo.owner_id];
                 } else {
-                  console.warn("[ExecuteMessage] Nó de notificação configurado para lead_owner, mas lead não possui assigned_to");
+                  console.warn("[ExecuteMessage] Nó de notificação configurado para lead_owner, mas o lead não tem responsável");
                 }
+              } else if (recipientType === "user" || (recipientType === "department" && !targetDeptId)) {
+                // Sem escolha não vira "todos": a empresa inteira recebia o aviso.
+                throw new Error(recipientType === "user" ? "Nenhum usuário escolhido no bloco." : "Nenhum departamento escolhido no bloco.");
               } else if (recipientType === "department" && targetDeptId) {
                 const { data: deptMembers } = await supabase
                   .from("department_members")
@@ -3755,7 +3455,10 @@ Deno.serve(async (req) => {
 
               if (recipientUserIds.length === 0) {
                 console.warn("[ExecuteMessage] Nenhum usuário destinatário encontrado para o nó de notificação");
-                notifyResults.push({ destPhone: phoneClean, success: true, deliveredUsers: [] });
+                notifyResults.push({
+                  destPhone: phoneClean, success: false, deliveredUsers: [],
+                  error: recipientType === "lead_owner" ? "O lead não tem responsável." : "Nenhum usuário para receber a notificação.",
+                });
                 continue;
               }
 
@@ -3790,7 +3493,7 @@ Deno.serve(async (req) => {
                 .select("id, user_id");
 
               if (alertInsertErr) {
-                console.error("[ExecuteMessage] Erro ao inserir alerts de notificação:", alertInsertErr);
+                throw new Error(`Falha ao gravar a notificação: ${alertInsertErr.message}`);
               }
 
               // Emitir broadcast Realtime para o sininho/popup tocar em tempo real
@@ -3850,18 +3553,21 @@ Deno.serve(async (req) => {
             }
           }
 
+          const notifyError = notifyResults.some(r => r.success) ? null : (notifyResults[0]?.error || "Notificação não enviada.");
+          if (notifyError) failNode(notifyError);
           await logNodeExecution(supabase, {
             executionId: workflowExecutionId,
             userId,
             nodeId: node.id,
             nodeType: node.node_type,
-            status: notifyResults.some(r => r.success) ? "success" : "error",
+            error: notifyError,
+            status: notifyError ? "error" : "success",
             startedAt: nodeStartedAt,
             input: { recipientType, targetDeptId, targetUserId, rawTitle, rawMessage },
             output: { results: notifyResults },
           });
 
-          const nextConn = connections.find(c => c.source_node_id === node.id);
+          const nextConn = nextOf(node.id);
           currentNodeId = nextConn ? nextConn.target_node_id : null;
           nodesProcessed++;
           continue;
@@ -3897,308 +3603,45 @@ Deno.serve(async (req) => {
             }];
           }
 
-          const affectedLeadIds: string[] = [];
-          const affectedDealIds: string[] = [];
           const webhookPayload = triggerContext?.webhookPayload as Record<string, any> | undefined;
-
-          if (mappings && mappings.length > 0) {
-            for (const dest of activeDestinations) {
-              let phoneClean = dest.group_jid.split("@")[0].replace(/\D/g, "");
-              const candidatePhone = triggerContext?.respondentPhone ? triggerContext.respondentPhone.replace(/\D/g, "") : phoneClean;
-
-              // 0. Pre-fetch target lead if available, so its properties are available as variables
-              let targetLead: any = null;
-              if (triggerContext?.leadId) {
-                const { data: leadData } = await supabase
-                  .from("leads")
-                  .select("id, name, phone, email, company_name, document, source_type, tags, custom_fields")
-                  .eq("id", triggerContext.leadId)
-                  .maybeSingle();
-                targetLead = leadData;
-              } else if (candidatePhone) {
-                const suffix = candidatePhone.slice(-8);
-                const { data: leadData } = await supabase
-                  .from("leads")
-                  .select("id, name, phone, email, company_name, document, source_type, tags, custom_fields")
-                  .eq("company_id", typedCampaign.company_id || typedCampaign.company_id)
-                  .or(`phone.eq.${candidatePhone},phone.ilike.%${suffix}`)
-                  .maybeSingle();
-                targetLead = leadData;
-              }
-
-              if (targetLead && triggerContext) {
-                triggerContext.leadId = targetLead.id;
-                if (!triggerContext.respondentName && targetLead.name) triggerContext.respondentName = targetLead.name;
-                if (!triggerContext.respondentPhone && targetLead.phone) triggerContext.respondentPhone = targetLead.phone;
-                if (!triggerContext.customFields) triggerContext.customFields = {};
-                triggerContext.customFields["name"] = targetLead.name || "";
-                triggerContext.customFields["nome"] = targetLead.name || "";
-                triggerContext.customFields["phone"] = targetLead.phone || "";
-                triggerContext.customFields["telefone"] = targetLead.phone || "";
-                triggerContext.customFields["email"] = targetLead.email || "";
-                triggerContext.customFields["document"] = targetLead.document || "";
-                triggerContext.customFields["company_name"] = targetLead.company_name || "";
-                triggerContext.customFields["empresa"] = targetLead.company_name || "";
-                if (targetLead.custom_fields && typeof targetLead.custom_fields === "object") {
-                  for (const [cfKey, cfVal] of Object.entries(targetLead.custom_fields)) {
-                    triggerContext.customFields[cfKey] = cfVal;
-                    triggerContext.customFields[`custom_fields.${cfKey}`] = cfVal;
-                  }
-                }
-              }
-              
-              // 1. Compute mappings
-              const leadUpdates: Record<string, any> = {};
-              const cfUpdates: Record<string, any> = {};
-              const dealUpdates: Record<string, any> = {};
-              let newTags: string[] | null = null;
-              let leadUpdated = false;
-
-              for (const mapping of mappings) {
-                // Resolve source value
-                let rawVal = "";
-                let cleanSource = (mapping.source || "").trim();
-
-                // If only a single raw webhook property (e.g. body.campo) without brackets
-                if (cleanSource && !cleanSource.includes("{") && webhookPayload && (cleanSource.startsWith("body.") || cleanSource.startsWith("headers.") || cleanSource.startsWith("query_params.") || cleanSource === "method")) {
-                  rawVal = getValueFromPath(webhookPayload, cleanSource);
-                } else {
-                  // Resolve all variables (name, phone, userResponse, body.xxx, custom_fields) in the manual text
-                  rawVal = replaceVariables(mapping.source || "");
-                  console.log(`[ExecuteMessage] Resolved field_op source: "${mapping.source}" => "${rawVal}"`);
-                }
-
-                // Apply transformations
-                if (mapping.transform === "uppercase") {
-                  rawVal = rawVal.toUpperCase();
-                } else if (mapping.transform === "lowercase") {
-                  rawVal = rawVal.toLowerCase();
-                } else if (mapping.transform === "trim") {
-                  rawVal = rawVal.replace(/\s+/g, " ").trim();
-                } else if (mapping.transform === "capitalize") {
-                  rawVal = rawVal.replace(/\b\w/g, (c) => c.toUpperCase());
-                } else if (mapping.transform === "numbers_only") {
-                  rawVal = rawVal.replace(/\D/g, "");
-                } else if (mapping.transform === "format_phone_br") {
-                  let onlyNums = rawVal.replace(/\D/g, "");
-                  if (onlyNums.length >= 10 && !onlyNums.startsWith("55")) {
-                    onlyNums = "55" + onlyNums;
-                  }
-                  rawVal = onlyNums;
-                }
-
-                // Normalization for phone
-                if (mapping.targetField === "phone" || mapping.targetField?.endsWith(".phone")) {
-                  rawVal = rawVal.replace(/\D/g, "");
-                }
-                let targetType = mapping.targetType;
-                let targetField = mapping.targetField || "";
-                
-                // If targetType is missing, infer it from targetField (e.g., 'lead.name' -> type 'lead', field 'name')
-                if (!targetType && targetField.includes('.')) {
-                  const parts = targetField.split('.');
-                  targetType = parts[0];
-                  targetField = parts.slice(1).join('.');
-                }
-
-                // Process target updates
-                if (targetType === "lead") {
-                  const fieldKey = targetField;
-                  if (fieldKey.startsWith("custom_fields.")) {
-                    const cfKey = fieldKey.substring("custom_fields.".length);
-                    cfUpdates[cfKey] = rawVal;
-                    leadUpdated = true;
-                    
-                    if (!triggerContext.customFields) triggerContext.customFields = {};
-                    (triggerContext.customFields as Record<string, string>)[cfKey] = rawVal;
-                    (triggerContext.customFields as Record<string, string>)[`custom_fields.${cfKey}`] = rawVal;
-                  } else if (fieldKey.startsWith("custom.")) {
-                    const cfKey = fieldKey.substring("custom.".length).replace(/^lead\./, "");
-                    cfUpdates[cfKey] = rawVal;
-                    leadUpdated = true;
-                    if (!triggerContext.customFields) triggerContext.customFields = {};
-                    (triggerContext.customFields as Record<string, string>)[cfKey] = rawVal;
-                    (triggerContext.customFields as Record<string, string>)[`custom_fields.${cfKey}`] = rawVal;
-                  } else if (["name", "phone", "email", "company_name", "document", "source"].includes(fieldKey)) {
-                    leadUpdates[fieldKey] = rawVal;
-                    leadUpdated = true;
-                    
-                    if (!triggerContext.customFields) triggerContext.customFields = {};
-                    (triggerContext.customFields as Record<string, string>)[`lead.${fieldKey}`] = rawVal;
-                    if (fieldKey === "name") {
-                      triggerContext.respondentName = rawVal;
-                      (triggerContext.customFields as Record<string, string>)["name"] = rawVal;
-                    }
-                    if (fieldKey === "phone") {
-                      triggerContext.respondentPhone = rawVal;
-                      (triggerContext.customFields as Record<string, string>)["phone"] = rawVal;
-                      // Update the active destination and phoneClean for fetching lead
-                      phoneClean = rawVal;
-                      if (dest.isPrivate) {
-                        dest.group_jid = `${rawVal}@s.whatsapp.net`;
-                        (dest as any).respondentJid = `${rawVal}@s.whatsapp.net`;
-                      }
-                    }
-                  } else if (fieldKey === "tags") {
-                    newTags = rawVal.split(",").map((t: string) => t.trim()).filter(Boolean);
-                    leadUpdated = true;
-                  } else {
-                    cfUpdates[fieldKey] = rawVal;
-                    leadUpdated = true;
-                    if (!triggerContext.customFields) triggerContext.customFields = {};
-                    (triggerContext.customFields as Record<string, string>)[fieldKey] = rawVal;
-                    (triggerContext.customFields as Record<string, string>)[`custom_fields.${fieldKey}`] = rawVal;
-                  }
-                } else if (targetType === "custom") {
-                  let cfKey = targetField;
-                  if (cfKey.startsWith("lead.")) {
-                    cfKey = cfKey.substring("lead.".length);
-                  }
-                  cfUpdates[cfKey] = rawVal;
-                  leadUpdated = true;
-                  if (!triggerContext.customFields) triggerContext.customFields = {};
-                  (triggerContext.customFields as Record<string, string>)[cfKey] = rawVal;
-                  (triggerContext.customFields as Record<string, string>)[`custom_fields.${cfKey}`] = rawVal;
-                  (triggerContext.customFields as Record<string, string>)[`custom.lead.${cfKey}`] = rawVal;
-                } else if (targetType === "deal") {
-                  const dealField = targetField;
-                  if (dealField === "title") dealUpdates.title = rawVal;
-                  else if (dealField === "value") dealUpdates.value = Number(rawVal) || 0;
-                  else if (dealField === "pipeline_id") dealUpdates.pipeline_id = rawVal || null;
-                  else if (dealField === "stage_id") dealUpdates.stage_id = rawVal || null;
-                } else if (targetType === "conversation") {
-                  if (targetField === "phone") {
-                    triggerContext.respondentPhone = rawVal;
-                    // Also update dest and phoneClean so the lead lookup uses the mapped phone
-                    phoneClean = rawVal;
-                    if (dest.isPrivate) {
-                      dest.group_jid = `${rawVal}@s.whatsapp.net`;
-                    }
-                  }
-                } else if (targetType === "variable") {
-                  if (!triggerContext.customFields) triggerContext.customFields = {};
-                  (triggerContext.customFields as Record<string, string>)[targetField] = rawVal;
-                }
-              }
-
-              // Auto-create lead if not exists yet so custom fields are saved
-              if (!targetLead && (phoneClean || triggerContext?.respondentPhone)) {
-                const effectivePhone = phoneClean || triggerContext?.respondentPhone;
-                const { data: newLead } = await supabase
-                  .from("leads")
-                  .insert({
-                    company_id: typedCampaign.company_id || triggerContext?.companyId,
-                    phone: effectivePhone,
-                    name: triggerContext?.respondentName || effectivePhone,
-                    custom_fields: {},
-                    created_at: new Date().toISOString(),
-                    updated_at: new Date().toISOString(),
-                  })
-                  .select("id, name, phone, email, company_name, document, source_type, tags, custom_fields")
-                  .maybeSingle();
-                targetLead = newLead;
-                if (targetLead && triggerContext) {
-                  triggerContext.leadId = targetLead.id;
-                }
-              }
-
-              // 3. Apply updates to the lead and deal if lead exists
-              if (targetLead) {
-                affectedLeadIds.push(targetLead.id);
-                const currentCf = { ...((targetLead.custom_fields as Record<string, any>) || {}) };
-                Object.assign(currentCf, cfUpdates);
-
-                if (newTags && newTags.length > 0) {
-                  const existingTags = Array.isArray(targetLead.tags) ? targetLead.tags : [];
-                  leadUpdates.tags = Array.from(new Set([...existingTags, ...newTags]));
-                }
-
-                if (leadUpdated) {
-                  const finalLeadUpdates = { ...leadUpdates };
-                  if (Object.keys(cfUpdates).length > 0) {
-                    finalLeadUpdates.custom_fields = currentCf;
-                  }
-                  await supabase
-                    .from("leads")
-                    .update(finalLeadUpdates)
-                    .eq("id", targetLead.id);
-                  console.log(`[ExecuteMessage] 📝 Updated lead ${targetLead.id} in field_op`);
-                }
-
-                if (Object.keys(dealUpdates).length > 0) {
-                  // Update or create CRM Deal
-                  const { data: existingDeal } = await supabase
-                    .from("deals")
-                    .select("id, title, value, pipeline_id, stage_id")
-                    .eq("lead_id", targetLead.id)
-                    .eq("company_id", typedCampaign.company_id || typedCampaign.company_id)
-                    .eq("status", "open")
-                    .order("created_at", { ascending: false })
-                    .limit(1)
-                    .maybeSingle();
-
-                  if (existingDeal) {
-                    await supabase
-                      .from("deals")
-                      .update(dealUpdates)
-                      .eq("id", existingDeal.id);
-                    affectedDealIds.push(existingDeal.id);
-
-                    if (dealUpdates.stage_id || dealUpdates.pipeline_id) {
-                      dispatchDealWorkflows(supabase, supabaseUrl, supabaseServiceKey, {
-                        dealId: existingDeal.id,
-                        pipelineId: dealUpdates.pipeline_id || existingDeal.pipeline_id,
-                        stageId: dealUpdates.stage_id || existingDeal.stage_id,
-                        leadId: targetLead.id,
-                        leadName: targetLead.name,
-                        leadPhone: targetLead.phone,
-                        companyId: typedCampaign.company_id,
-                      });
-                    }
-                  } else {
-                    const { data: newDeal } = await supabase
-                      .from("deals")
-                      .insert({
-                        company_id: typedCampaign.company_id || typedCampaign.company_id,
-                        lead_id: targetLead.id,
-                        title: dealUpdates.title || `Negócio ${targetLead.name || targetLead.phone}`,
-                        value: dealUpdates.value || 0,
-                        pipeline_id: dealUpdates.pipeline_id || null,
-                        stage_id: dealUpdates.stage_id || null,
-                        status: "open"
-                      })
-                      .select("id")
-                      .single();
-                    if (newDeal) {
-                      affectedDealIds.push(newDeal.id);
-                      if (dealUpdates.stage_id || dealUpdates.pipeline_id) {
-                        dispatchDealWorkflows(supabase, supabaseUrl, supabaseServiceKey, {
-                          dealId: newDeal.id,
-                          pipelineId: dealUpdates.pipeline_id,
-                          stageId: dealUpdates.stage_id,
-                          leadId: targetLead.id,
-                          leadName: targetLead.name,
-                          leadPhone: targetLead.phone,
-                          companyId: typedCampaign.company_id,
-                        });
-                      }
-                    }
-                  }
-                }
-              }
-
-
+          const mappingResult = await runFieldMapping(supabase, mappings || [], crmTarget(), runContext, (source) => {
+            const clean = source.trim();
+            // Caminho do webhook escrito sem chaves (ex.: body.campo)
+            if (webhookPayload && !clean.includes("{") && (/^(body|headers|query_params)\./.test(clean) || clean === "method")) {
+              return getValueFromPath(webhookPayload, clean);
+            }
+            return replaceVariables(source);
+          });
+          if (mappingResult.leadId) runContext.leadId = mappingResult.leadId;
+          if (mappingResult.phone) {
+            // O contato passou a ser este número: os próximos envios vão para ele.
+            const privateDests = activeDestinations.filter((d) => d.isPrivate);
+            if (privateDests.length === 1) {
+              privateDests[0].group_jid = `${mappingResult.phone}@s.whatsapp.net`;
+              runContext.respondentJid = privateDests[0].group_jid;
             }
           }
+          dispatchDealEvents(mappingResult.dealEvents);
+          variablesStale = true;
+
+          const mappingError = !mappings || mappings.length === 0
+            ? "O bloco não tem nenhum mapeamento."
+            : mappingResult.status === "error" ? mappingResult.message : null;
+          const mappingErrorConn = mappingError ? errorOf(node.id) : undefined;
+          if (mappingError) failNode(mappingError);
 
           await logNodeExecution(supabase, {
             executionId: workflowExecutionId, userId, nodeId: node.id, nodeType: node.node_type,
-            status: "success", startedAt: nodeStartedAt,
+            status: mappingError ? "error" : "success", startedAt: nodeStartedAt,
             input: { mappings },
-            output: { affectedLeadIds, affectedDealIds },
+            output: {
+              message: mappingResult.message,
+              affectedLeadIds: mappingResult.leadId ? [mappingResult.leadId] : [],
+              affectedDealIds: mappingResult.dealIds,
+            },
+            error: mappingError,
           });
-          const nextConn = connections.find(c => c.source_node_id === node.id);
-          currentNodeId = nextConn ? nextConn.target_node_id : null;
+          currentNodeId = (mappingErrorConn || nextOf(node.id))?.target_node_id || null;
           nodesProcessed++;
           continue;
         }
@@ -4206,7 +3649,7 @@ Deno.serve(async (req) => {
         // ============= CONDITION / FORK NODES =============
         if (node.node_type === "condition") {
           let leadData: any = null;
-          const companyId = typedCampaign.company_id || typedCampaign.company_id;
+          const companyId = workflowCompanyId as string;
 
           const ctxLeadId = triggerContext?.leadId || triggerContext?.lead_id || triggerContext?.contactId;
           const ctxPhone = triggerContext?.contactPhone || triggerContext?.respondentPhone || triggerContext?.phone;
@@ -4273,7 +3716,7 @@ Deno.serve(async (req) => {
           let matchedRuleId: string | null = null;
 
           if (rules.length > 0) {
-            for (const rule of rules) {
+            for (const [ruleIndex, rule] of rules.entries()) {
               const ruleResult = await evaluateExtensibleCondition(
                 { conditionType: rule.conditionType, parameters: rule.parameters },
                 leadData,
@@ -4283,8 +3726,8 @@ Deno.serve(async (req) => {
               );
               if (ruleResult.matched) {
                 matched = true;
-                matchedRuleId = rule.id || null;
-                branch = rule.id || ruleResult.branch || "yes";
+                matchedRuleId = conditionRuleOutput(rule, ruleIndex);
+                branch = matchedRuleId;
                 break;
               }
             }
@@ -4318,20 +3761,7 @@ Deno.serve(async (req) => {
             },
           });
 
-          let matchConn = connections.find(c =>
-            c.source_node_id === node.id && (
-              c.condition_path === branch ||
-              (matchedRuleId && c.condition_path === matchedRuleId) ||
-              (matched && (c.condition_path === "yes" || c.condition_path === "true" || c.condition_path === "found" || c.condition_path === "matched")) ||
-              (!matched && (c.condition_path === "no" || c.condition_path === "false" || c.condition_path === "not_found" || c.condition_path === "not_matched" || c.condition_path === "fallback"))
-            )
-          );
-
-          if (!matchConn && !matched) {
-            matchConn = connections.find(c =>
-              c.source_node_id === node.id && (c.condition_path === "fallback" || c.condition_path === "no" || c.condition_path === "not_found" || c.condition_path === null)
-            );
-          }
+          const matchConn = conditionConnection(connections, node.id, { matched, branch, ruleCount: rules.length });
 
           currentNodeId = matchConn ? matchConn.target_node_id : null;
           nodesProcessed++;
@@ -4401,7 +3831,7 @@ Deno.serve(async (req) => {
           const normalized = normalizeDelayConfig(node.config);
           const delayMs = normalized.delayMs;
           const resumeAt = new Date(nodeStartedAt.getTime() + delayMs);
-          const nextConn = connections.find(c => c.source_node_id === node.id);
+          const nextConn = nextOf(node.id);
           const nextNodeId = nextConn ? nextConn.target_node_id : null;
           const nextNodeIndex = nextNodeId ? sortedNodes.findIndex(n => n.id === nextNodeId) : nodesProcessed + 1;
 
@@ -4433,7 +3863,7 @@ Deno.serve(async (req) => {
                 current_node_id: nextNodeId,
                 current_node_index: nextNodeIndex >= 0 ? nextNodeIndex : nodesProcessed + 1,
                 trigger_context: {
-                  ...(triggerContext || {}),
+                  ...runContext,
                   instanceId: activeInstanceId,
                   resumeNodeId: nextNodeId,
                   waitingType: "delay",
@@ -4614,15 +4044,7 @@ Deno.serve(async (req) => {
             input: node.config, output: { results: nodeResults },
           });
 
-          let nextNodeId = null;
-          if (hasErrors) {
-             const errorConn = connections.find(c => c.source_node_id === node.id && c.source_port_id === "error");
-             if (errorConn) nextNodeId = errorConn.target_node_id;
-          }
-          if (!nextNodeId && !hasErrors) {
-             const defaultConn = connections.find(c => c.source_node_id === node.id && (!c.source_port_id || c.source_port_id === "default"));
-             nextNodeId = defaultConn ? defaultConn.target_node_id : null;
-          }
+          const nextNodeId: string | null = (hasErrors ? errorOf(node.id) : nextOf(node.id))?.target_node_id || null;
 
           if (hasErrors && !nextNodeId) {
              console.log(`[ExecuteMessage] Node ${node.id} failed without error path, aborting.`);
@@ -4848,7 +4270,7 @@ Deno.serve(async (req) => {
             status: nodeResults.some(r => r.status === "failed") ? "error" : "success", startedAt: nodeStartedAt,
             input: formattedConfig, output: { results: nodeResults },
           });
-          const nextConn = connections.find(c => c.source_node_id === node.id);
+          const nextConn = nextOf(node.id);
           currentNodeId = nextConn ? nextConn.target_node_id : null;
           nodesProcessed++;
           continue;
@@ -4875,7 +4297,7 @@ Deno.serve(async (req) => {
               status: "not_executed", startedAt: nodeStartedAt,
               input: node.config, error: { message: "No URL configured" },
             });
-            const nextConn = connections.find(c => c.source_node_id === node.id);
+            const nextConn = nextOf(node.id);
             currentNodeId = nextConn ? nextConn.target_node_id : null;
             nodesProcessed++;
             continue;
@@ -4994,7 +4416,7 @@ Deno.serve(async (req) => {
             console.log(`[ExecuteMessage] Webhook node ${node.id} failed, aborting.`);
             break;
           }
-          const nextConn = connections.find(c => c.source_node_id === node.id);
+          const nextConn = nextOf(node.id);
           currentNodeId = nextConn ? nextConn.target_node_id : null;
           nodesProcessed++;
           continue;
@@ -5049,14 +4471,9 @@ Deno.serve(async (req) => {
             nextConn = nodeConns.find((c) => c.condition_path && c.condition_path.toLowerCase().trim() === lowerLabel);
           }
 
-          if (!nextConn && nodeConns.length > 0) {
-            const idxNum = rawOptIndex !== undefined && rawOptIndex !== null ? Number(rawOptIndex) : -1;
-            if (idxNum >= 0 && idxNum < nodeConns.length) {
-              nextConn = nodeConns[idxNum];
-            } else if (nodeConns.length === 1) {
-              nextConn = nodeConns[0];
-            }
-          }
+          // Sem saída própria, só serve uma saída única sem nome. Antes usava a posição da linha e a pessoa
+          // caía no caminho de outra opção, ou no de erro.
+          if (!nextConn) nextConn = nodeConns.find((c) => !c.condition_path || c.condition_path === "default");
 
           if (nextConn) {
             console.log(`[ExecuteMessage] ✅ Found outgoing edge for poll option "${selectedOptionLabel || selectedOptionId}" -> target node ${nextConn.target_node_id}`);
@@ -5081,7 +4498,7 @@ Deno.serve(async (req) => {
             const normalized = normalizeDelayConfig(delayConfig);
             const delayMs = normalized.delayMs;
             const resumeAt = new Date(nodeStartedAt.getTime() + delayMs);
-            const nextConn = connections.find(c => c.source_node_id === node.id);
+            const nextConn = nextOf(node.id);
             const nextNodeId = nextConn ? nextConn.target_node_id : null;
             const nextNodeIndex = nextNodeId ? sortedNodes.findIndex(n => n.id === nextNodeId) : nodesProcessed + 1;
 
@@ -5110,7 +4527,7 @@ Deno.serve(async (req) => {
                   current_node_id: nextNodeId,
                   current_node_index: nextNodeIndex >= 0 ? nextNodeIndex : nodesProcessed + 1,
                   trigger_context: {
-                    ...(triggerContext || {}),
+                    ...runContext,
                     instanceId: activeInstanceId,
                     resumeNodeId: nextNodeId,
                     waitingType: "delay",
@@ -5221,6 +4638,8 @@ Deno.serve(async (req) => {
           
           let subFailed = false;
           let subFailedError: string | null = null;
+          const destinationsBeforeBlock = [...activeDestinations];
+          const missingCustomDest = rawCustomDest && effectiveContentDestinations.length === 0;
           let hasSentPollInSubMessages = false;
           // Requisições enviadas ao destino (n8n/WAHA) por este bloco, exibidas na aba "Saída" das execuções.
           const sentRequests: Array<Record<string, unknown>> = [];
@@ -5259,22 +4678,24 @@ Deno.serve(async (req) => {
               continue;
             }
 
-            const subAction = getActionForNodeType(subNodeType);
-            
             // Format the sub-message config as if it was a standalone node config
             const subConfig = { ...subMsg };
             delete subConfig.id;
             delete subConfig.type;
-            
-            // Format text fields and replace variables
-            const formattedConfig = formatNodeConfig(subConfig, subNodeType);
-            const textFields = ["text", "content", "message", "caption", "title", "description", "footer", "question", "url", "filename"];
-            textFields.forEach((field) => {
-              if (typeof formattedConfig[field] === "string") {
-                formattedConfig[field] = replaceVariables(formattedConfig[field] as string);
-              }
-            });
-            formattedConfig.mention_all = Boolean(subConfig.mention_all ?? subConfig.mentionAll ?? false);
+
+            const { config: formattedConfig, problem: subProblem } = prepareContent(subNodeType, subConfig);
+            if (subProblem && subNodeType === "message" && !missingCustomDest) {
+              // Texto vazio (ex.: a única variável ficou sem valor): pula o item e segue o fluxo.
+              sentRequests.push({ type: subNodeType, status: "skipped", reason: subProblem });
+              continue;
+            }
+            if (missingCustomDest || subProblem) {
+              subFailed = true;
+              subFailedError = missingCustomDest
+                ? "O destino personalizado do bloco não está entre os grupos deste fluxo."
+                : `Item "${subNodeType}" não enviado: ${subProblem}.`;
+              break;
+            }
 
             const isUserInputSubNode = subNodeType === "user_input" || subNodeType === "question" || subNodeType === "pergunta";
             if (isUserInputSubNode) {
@@ -5301,6 +4722,8 @@ Deno.serve(async (req) => {
             // Send to all destinations in parallel
             const destResults = await Promise.allSettled(
               effectiveContentDestinations.map(async (dest) => {
+                const { type: sendType, config: formattedConfig } = prepareContent(subNodeType, subConfig, dest);
+                const subAction = getActionForNodeType(sendType);
                 const isSubNodePrivate = Boolean(
                   formattedConfig.sendPrivate ?? formattedConfig.send_private ?? subMsg.sendPrivate ?? subMsg.send_private ?? false
                 );
@@ -5315,7 +4738,7 @@ Deno.serve(async (req) => {
                   action: subAction,
                   node: {
                     id: subMsg.id || node.id,
-                    type: subNodeType,
+                    type: sendType,
                     order: node.node_order,
                     config: formattedConfig,
                   },
@@ -5382,7 +4805,7 @@ Deno.serve(async (req) => {
                       ? (triggerContext?.respondentName || triggerContext?.respondentPhone)
                       : (dest.group_name || triggerContext?.respondentName)
                     );
-                const effectiveCompanyId = triggerContext?.companyId || typedCampaign?.company_id || "dcb34e9a-1510-4137-aecd-cec0c6d548c4";
+                const effectiveCompanyId = workflowCompanyId || undefined;
 
                 // Reflete o status "enviando" imediatamente no chat (reloginho 🕒)
                 let pendingChatSync: { conversationId?: string; messageId?: string } | null = null;
@@ -5596,8 +5019,8 @@ Deno.serve(async (req) => {
               }
             }
 
-            activeDestinations = successfulSubDests;
-            if (activeDestinations.length === 0) {
+            if (successfulSubDests.length > 0) activeDestinations = successfulSubDests;
+            if (successfulSubDests.length === 0) {
               subFailed = true;
               console.log(`[ExecuteMessage] ❌ Content node ${node.id} sub-message failed for all destinations.`);
               break;
@@ -5622,7 +5045,15 @@ Deno.serve(async (req) => {
           });
           
           if (subFailed) {
-            nodesFailed++;
+            failNode(subFailedError || "Falha ao enviar a mensagem.");
+            const contentErrorConn = errorOf(node.id);
+            if (contentErrorConn) {
+              // Saída "erro" do bloco: era desenhada no construtor, mas o motor sempre parava aqui.
+              activeDestinations = destinationsBeforeBlock;
+              currentNodeId = contentErrorConn.target_node_id;
+              nodesProcessed++;
+              continue;
+            }
             console.log(`[ExecuteMessage] ❌ Content node ${node.id} sub-message failed, aborting sequence continuation.`);
             break;
           }
@@ -5641,7 +5072,7 @@ Deno.serve(async (req) => {
                 current_node_id: node.id,
                 current_node_index: Math.max(0, sortedNodes.findIndex(n => n.id === node.id)),
                 trigger_context: {
-                  ...(triggerContext || {}),
+                  ...runContext,
                   instanceId: activeInstanceId,
                   resumeNodeId: node.id,
                   resumeContentNodeId: node.id,
@@ -5671,18 +5102,17 @@ Deno.serve(async (req) => {
           if (hasSentUserInputInSubMessages) {
             console.log(`[ExecuteMessage] ⏸️ User Input message sent in content node ${node.id}. Pausing workflow ${workflowExecutionId} to wait for reply...`);
 
-            const nextConn = connections.find(c => c.source_node_id === node.id && c.condition_path !== "timeout" && c.condition_path !== "error")
-              || connections.find(c => c.source_node_id === node.id);
+            const nextConn = nextOf(node.id);
             const nextNodeId = nextConn ? nextConn.target_node_id : null;
 
             const timeoutConn = connections.find(c => c.source_node_id === node.id && c.condition_path === "timeout");
             const timeoutNodeId = timeoutConn ? timeoutConn.target_node_id : null;
 
+            const timeoutMs = (userInputSubMsgConfig?.timeoutMs || (node.config as any)?.timeoutMs || 3600000) as number;
             for (const dest of activeDestinations) {
               const rawDestPhone = triggerContext?.respondentPhone || (dest.group_jid ? dest.group_jid.split("@")[0] : "");
               const destPhoneClean = rawDestPhone ? rawDestPhone.replace(/\D/g, "") : "";
               const targetField = (userInputSubMsgConfig?.targetField || (node.config as any)?.targetField || "") as string;
-              const timeoutMs = (userInputSubMsgConfig?.timeoutMs || (node.config as any)?.timeoutMs || 3600000) as number;
 
               let effectiveLeadId = triggerContext?.leadId || null;
               if (!effectiveLeadId && destPhoneClean) {
@@ -5721,7 +5151,7 @@ Deno.serve(async (req) => {
                 status: "waiting",
                 updated_at: new Date().toISOString(),
                 trigger_payload: {
-                  ...(triggerContext || {}),
+                  ...runContext,
                   instanceId: activeInstanceId,
                   waitingNodeId: node.id,
                   resumeNodeId: nextNodeId,
@@ -5736,9 +5166,7 @@ Deno.serve(async (req) => {
               })
               .eq("id", workflowExecutionId);
 
-            await supabase
-              .from("sequence_executions")
-              .upsert({
+            await savePause({
                 id: workflowExecutionId,
                 user_id: userId,
                 campaign_id: effectiveCampaignId,
@@ -5746,7 +5174,7 @@ Deno.serve(async (req) => {
                 message_id: typedMessage?.id || null,
                 current_node_id: nextNodeId,
                 trigger_context: {
-                  ...(triggerContext || {}),
+                  ...runContext,
                   instanceId: activeInstanceId,
                   waitingNodeId: node.id,
                   resumeNodeId: nextNodeId,
@@ -5761,7 +5189,7 @@ Deno.serve(async (req) => {
                 resume_at: null,
                 nodes_processed: nodesProcessed + 1,
                 nodes_failed: nodesFailed,
-              }, { onConflict: "user_id,sequence_id" });
+              });
 
             return new Response(
               JSON.stringify({
@@ -5783,16 +5211,14 @@ Deno.serve(async (req) => {
               .update({ status: "waiting", updated_at: new Date().toISOString() })
               .eq("id", workflowExecutionId);
 
-            await supabase
-              .from("sequence_executions")
-              .upsert({
+            await savePause({
                 id: workflowExecutionId,
                 user_id: userId,
                 campaign_id: effectiveCampaignId,
                 sequence_id: effectiveSequenceId,
                 message_id: typedMessage?.id || null,
                 trigger_context: {
-                  ...(triggerContext || {}),
+                  ...runContext,
                   instanceId: activeInstanceId,
                   resumeNodeId: node.id,
                 },
@@ -5802,7 +5228,7 @@ Deno.serve(async (req) => {
                 resume_at: null,
                 nodes_processed: nodesProcessed + 1,
                 nodes_failed: nodesFailed,
-              }, { onConflict: "user_id,sequence_id" });
+              });
 
             return new Response(
               JSON.stringify({
@@ -5815,8 +5241,7 @@ Deno.serve(async (req) => {
             );
           }
           
-          const nextConn = connections.find(c => c.source_node_id === node.id && c.condition_path !== "timeout" && c.condition_path !== "error")
-            || connections.find(c => c.source_node_id === node.id);
+          const nextConn = nextOf(node.id);
           currentNodeId = nextConn ? nextConn.target_node_id : null;
           nodesProcessed++;
           continue;
@@ -5849,7 +5274,8 @@ Deno.serve(async (req) => {
             });
 
             // Route to error outcome port
-            const nextConn = connections.find(c => c.source_node_id === node.id && c.condition_path === "error");
+            const nextConn = errorOf(node.id);
+            if (!nextConn) failNode("O bloco de ligação falhou e não tem saída de erro ligada.");
             currentNodeId = nextConn ? nextConn.target_node_id : null;
             nodesProcessed++;
             continue;
@@ -5872,6 +5298,9 @@ Deno.serve(async (req) => {
               output: { status: "completed", uraResult },
             });
 
+            // Consumido: um segundo bloco de URA no mesmo fluxo não pode herdar este resultado.
+            delete (triggerContext as any).uraResult;
+
             // Map DTMF digit to path: if digit is in 0-9, *, #, map to "dtmf_" + digit
             let conditionPath = uraResult;
             if (["0","1","2","3","4","5","6","7","8","9","*","#"].includes(uraResult)) {
@@ -5886,31 +5315,13 @@ Deno.serve(async (req) => {
           }
 
           // If not resuming, we must queue a new URA task, call the dispatch function, and pause the workflow
-          const companyId = triggerContext?.companyId || typedCampaign.company_id;
-          let lead = null;
-          const resolvedLeadId = triggerContext?.leadId || triggerContext?.respondentId;
+          const companyId = workflowCompanyId;
           const firstDest = activeDestinations[0];
           const phoneClean = firstDest?.group_jid?.split("@")[0]?.replace(/\D/g, "");
           const resolvedPhone = phoneClean || triggerContext?.respondentPhone || triggerContext?.contactPhone;
 
-          if (resolvedLeadId) {
-            const { data: lData } = await supabase
-              .from("leads")
-              .select("id, name, phone, company_id")
-              .eq("id", resolvedLeadId)
-              .maybeSingle();
-            lead = lData;
-          } else if (resolvedPhone) {
-            const { data: lData } = await supabase
-              .from("leads")
-              .select("id, name, phone, company_id")
-              .eq("company_id", companyId)
-              .eq("phone", resolvedPhone)
-              .maybeSingle();
-            lead = lData;
-          }
-
-          const leadId = resolvedLeadId || lead?.id;
+          const lead = await findWorkflowLead(supabase, { companyId, leadId: runContext.leadId || runContext.respondentId, phone: resolvedPhone });
+          const leadId = lead?.id;
           const leadPhone = lead?.phone || resolvedPhone || "";
 
           if (!leadId || !leadPhone) {
@@ -5925,7 +5336,8 @@ Deno.serve(async (req) => {
               input: node.config,
               output: { error: "Missing lead ID or phone" },
             });
-            const nextConn = connections.find(c => c.source_node_id === node.id && c.condition_path === "error");
+            const nextConn = errorOf(node.id);
+            if (!nextConn) failNode("O bloco de ligação falhou e não tem saída de erro ligada.");
             currentNodeId = nextConn ? nextConn.target_node_id : null;
             nodesProcessed++;
             continue;
@@ -5977,7 +5389,8 @@ Deno.serve(async (req) => {
               input: node.config,
               output: { error: taskError.message },
             });
-            const nextConn = connections.find(c => c.source_node_id === node.id && c.condition_path === "error");
+            const nextConn = errorOf(node.id);
+            if (!nextConn) failNode("O bloco de ligação falhou e não tem saída de erro ligada.");
             currentNodeId = nextConn ? nextConn.target_node_id : null;
             nodesProcessed++;
             continue;
@@ -6005,20 +5418,16 @@ Deno.serve(async (req) => {
             .eq("id", workflowExecutionId);
 
           // Update sequence execution state
-          await supabase
-            .from("sequence_executions")
-            .upsert({
+          await savePause({
               user_id: userId || typedCampaign.user_id,
               sequence_id: effectiveSequenceId,
               status: "paused",
               resume_at: null,
               trigger_context: {
-                ...triggerContext,
+                ...runContext,
                 instanceId: activeInstanceId,
                 resumeNodeId: node.id,
               }
-            }, {
-              onConflict: "user_id,sequence_id"
             });
 
           // Dispatch the task asynchronously
@@ -6078,37 +5487,23 @@ Deno.serve(async (req) => {
                (callResult === "success" && (c.condition_path === "success" || c.condition_path === "completed")) ||
                (callResult === "no_success" && (c.condition_path === "no_success" || c.condition_path === "failed")))
             );
+            // Consumido: um segundo bloco de ligação no mesmo fluxo não pode herdar este resultado.
+            delete (triggerContext as any).callResult;
+            delete (triggerContext as any).actionId;
+            delete (triggerContext as any).actionOutput;
             currentNodeId = nextConn ? nextConn.target_node_id : null;
             nodesProcessed++;
             continue;
           }
 
           // If not resuming, we must queue a new call task and pause the workflow
-          const companyId = triggerContext?.companyId || typedCampaign.company_id;
-          let lead = null;
-          const resolvedLeadId = triggerContext?.leadId || triggerContext?.respondentId;
+          const companyId = workflowCompanyId;
           const firstDest = activeDestinations[0];
           const phoneClean = firstDest?.group_jid?.split("@")[0]?.replace(/\D/g, "");
           const resolvedPhone = phoneClean || triggerContext?.respondentPhone || triggerContext?.contactPhone;
 
-          if (resolvedLeadId) {
-            const { data: lData } = await supabase
-              .from("leads")
-              .select("id, name, phone, company_id")
-              .eq("id", resolvedLeadId)
-              .maybeSingle();
-            lead = lData;
-          } else if (resolvedPhone) {
-            const { data: lData } = await supabase
-              .from("leads")
-              .select("id, name, phone, company_id")
-              .eq("company_id", companyId)
-              .eq("phone", resolvedPhone)
-              .maybeSingle();
-            lead = lData;
-          }
-
-          const leadId = resolvedLeadId || lead?.id;
+          const lead = await findWorkflowLead(supabase, { companyId, leadId: runContext.leadId || runContext.respondentId, phone: resolvedPhone });
+          const leadId = lead?.id;
           const leadPhone = lead?.phone || resolvedPhone || "";
 
           if (!leadId) {
@@ -6123,7 +5518,8 @@ Deno.serve(async (req) => {
               input: node.config,
               output: { error: "Missing lead ID" },
             });
-            const nextConn = connections.find(c => c.source_node_id === node.id && c.condition_path === "error");
+            const nextConn = errorOf(node.id);
+            if (!nextConn) failNode("O bloco de ligação falhou e não tem saída de erro ligada.");
             currentNodeId = nextConn ? nextConn.target_node_id : null;
             nodesProcessed++;
             continue;
@@ -6193,7 +5589,8 @@ Deno.serve(async (req) => {
               input: node.config,
               output: { error: taskError.message },
             });
-            const nextConn = connections.find(c => c.source_node_id === node.id && c.condition_path === "error");
+            const nextConn = errorOf(node.id);
+            if (!nextConn) failNode("O bloco de ligação falhou e não tem saída de erro ligada.");
             currentNodeId = nextConn ? nextConn.target_node_id : null;
             nodesProcessed++;
             continue;
@@ -6220,20 +5617,16 @@ Deno.serve(async (req) => {
             .eq("id", workflowExecutionId);
 
           // Update sequence execution state
-          await supabase
-            .from("sequence_executions")
-            .upsert({
+          await savePause({
               user_id: userId || typedCampaign.user_id,
               sequence_id: effectiveSequenceId,
               status: "paused",
               resume_at: null,
               trigger_context: {
-                ...triggerContext,
+                ...runContext,
                 instanceId: activeInstanceId,
                 resumeNodeId: node.id,
               }
-            }, {
-              onConflict: "user_id,sequence_id"
             });
 
           return new Response(
@@ -6309,6 +5702,7 @@ Deno.serve(async (req) => {
             })
             .select().single();
 
+          let statusError: string | null = null;
           try {
             // Publish status via WAHA dispatcher
             const result = await sendWhatsAppMessage(payload);
@@ -6324,10 +5718,12 @@ Deno.serve(async (req) => {
                 .eq("id", logEntry.id);
             }
             if (!result.ok) {
-              nodesFailed++;
+              statusError = `Falha ao publicar o status (HTTP ${result.status}): ${typeof result.details === "string" ? result.details : JSON.stringify(result.details || "")}`;
+              failNode(statusError);
             }
           } catch (err: any) {
             console.error(`[ExecuteMessage] Failed to post status:`, err);
+            statusError = err?.message || String(err);
             if (logEntry) {
               await supabase
                 .from("group_message_logs")
@@ -6337,7 +5733,7 @@ Deno.serve(async (req) => {
                 })
                 .eq("id", logEntry.id);
             }
-            nodesFailed++;
+            failNode(statusError || "Falha ao publicar o status.");
           }
 
           await logNodeExecution(supabase, {
@@ -6345,13 +5741,14 @@ Deno.serve(async (req) => {
             userId,
             nodeId: node.id,
             nodeType: node.node_type,
-            status: nodesFailed === 0 ? "success" : "error",
+            status: statusError ? "error" : "success",
+            error: statusError,
             startedAt: nodeStartedAt,
             input: formattedConfig,
-            output: { status: "queued", type: statusType, instance_id: activeInstanceId },
+            output: { status: statusError ? "failed" : "queued", type: statusType, instance_id: activeInstanceId },
           });
 
-          const nextConn = connections.find(c => c.source_node_id === node.id);
+          const nextConn = nextOf(node.id);
           currentNodeId = nextConn ? nextConn.target_node_id : null;
           nodesProcessed++;
           continue;
@@ -6374,18 +5771,17 @@ Deno.serve(async (req) => {
           if (!standaloneQuestionText) {
             console.log(`[ExecuteMessage] ℹ️ Entrada do Usuário vazia no node ${node.id}. Pulando envio de mensagem para WhatsApp e pausando workflow para aguardar resposta...`);
 
-            const nextConn = connections.find(c => c.source_node_id === node.id && c.condition_path !== "timeout" && c.condition_path !== "error")
-              || connections.find(c => c.source_node_id === node.id);
+            const nextConn = nextOf(node.id);
             const nextNodeId = nextConn ? nextConn.target_node_id : null;
 
             const timeoutConn = connections.find(c => c.source_node_id === node.id && c.condition_path === "timeout");
             const timeoutNodeId = timeoutConn ? timeoutConn.target_node_id : null;
 
+            const timeoutMs = ((node.config as any)?.timeoutMs || 3600000) as number;
             for (const dest of activeDestinations) {
               const rawDestPhone = triggerContext?.respondentPhone || (dest.group_jid ? dest.group_jid.split("@")[0] : "");
               const destPhoneClean = rawDestPhone ? rawDestPhone.replace(/\D/g, "") : "";
               const targetField = ((node.config as any)?.targetField || "") as string;
-              const timeoutMs = ((node.config as any)?.timeoutMs || 3600000) as number;
 
               let effectiveLeadId = triggerContext?.leadId || null;
               if (!effectiveLeadId && destPhoneClean) {
@@ -6435,7 +5831,7 @@ Deno.serve(async (req) => {
                 status: "waiting",
                 updated_at: new Date().toISOString(),
                 trigger_payload: {
-                  ...(triggerContext || {}),
+                  ...runContext,
                   instanceId: activeInstanceId,
                   waitingNodeId: node.id,
                   resumeNodeId: nextNodeId,
@@ -6447,9 +5843,7 @@ Deno.serve(async (req) => {
               })
               .eq("id", workflowExecutionId);
 
-            await supabase
-              .from("sequence_executions")
-              .upsert({
+            await savePause({
                 id: workflowExecutionId,
                 user_id: userId,
                 campaign_id: effectiveCampaignId,
@@ -6457,7 +5851,7 @@ Deno.serve(async (req) => {
                 message_id: typedMessage?.id || null,
                 current_node_id: nextNodeId,
                 trigger_context: {
-                  ...(triggerContext || {}),
+                  ...runContext,
                   instanceId: activeInstanceId,
                   waitingNodeId: node.id,
                   resumeNodeId: nextNodeId,
@@ -6472,7 +5866,7 @@ Deno.serve(async (req) => {
                 resume_at: null,
                 nodes_processed: nodesProcessed + 1,
                 nodes_failed: nodesFailed,
-              }, { onConflict: "user_id,sequence_id" });
+              });
 
             return new Response(
               JSON.stringify({
@@ -6530,20 +5924,10 @@ Deno.serve(async (req) => {
 
         const destResults = await Promise.allSettled(
           effectiveNodeDestinations.map(async (dest) => {
-            const action = getActionForNodeType(node.node_type);
-            
-            // Clone and format config, applying variable replacement
-            const formattedConfig = formatNodeConfig(node.config, node.node_type);
-            
-            // Replace variables in text fields (including url and filename for dynamic media)
-            const textFields = ["text", "content", "message", "caption", "title", "description", "footer", "question", "url", "filename"];
-            textFields.forEach((field) => {
-              if (typeof formattedConfig[field] === "string") {
-                formattedConfig[field] = replaceVariables(formattedConfig[field] as string);
-              }
-            });
-            formattedConfig.mention_all = Boolean(node.config?.mention_all ?? node.config?.mentionAll ?? false);
-            
+            const { type: sendType, config: formattedConfig, problem: nodeProblem } = prepareContent(node.node_type, node.config, dest);
+            if (nodeProblem) return { ok: false, dest, status: "failed", error: `Bloco não enviado: ${nodeProblem}.` };
+            const action = getActionForNodeType(sendType);
+
             const isNodePrivate = Boolean(
               formattedConfig.sendPrivate ?? formattedConfig.send_private ?? node.config?.sendPrivate ?? node.config?.send_private ?? false
             );
@@ -6625,7 +6009,7 @@ Deno.serve(async (req) => {
                   ? (triggerContext?.respondentName || triggerContext?.respondentPhone)
                   : (dest.group_name || triggerContext?.respondentName)
                 );
-            const effectiveCompanyId = triggerContext?.companyId || typedCampaign?.company_id || "dcb34e9a-1510-4137-aecd-cec0c6d548c4";
+            const effectiveCompanyId = workflowCompanyId || undefined;
 
             // Reflete o status "enviando" imediatamente no chat (reloginho 🕒)
             let pendingChatSync: { conversationId?: string; messageId?: string } | null = null;
@@ -6757,8 +6141,7 @@ Deno.serve(async (req) => {
 
                 if (node.node_type === "user_input" || node.node_type === "question" || node.node_type === "pergunta") {
                   pauseForUserInput = true;
-                  const nextConn = connections.find(c => c.source_node_id === node.id && c.condition_path !== "timeout" && c.condition_path !== "error")
-                    || connections.find(c => c.source_node_id === node.id);
+                  const nextConn = nextOf(node.id);
                   userInputNextNodeId = nextConn ? nextConn.target_node_id : null;
 
                   const timeoutConn = connections.find(c => c.source_node_id === node.id && c.condition_path === "timeout");
@@ -6910,15 +6293,13 @@ Deno.serve(async (req) => {
             .update({ status: "waiting", updated_at: new Date().toISOString() })
             .eq("id", workflowExecutionId);
 
-          await supabase
-            .from("sequence_executions")
-            .upsert({
+          await savePause({
               user_id: userId,
               campaign_id: effectiveCampaignId,
               sequence_id: effectiveSequenceId,
               message_id: typedMessage?.id || null,
               trigger_context: {
-                ...(triggerContext || {}),
+                ...runContext,
                 instanceId: activeInstanceId,
                 resumeNodeId: node.id,
               },
@@ -6928,7 +6309,7 @@ Deno.serve(async (req) => {
               resume_at: null,
               nodes_processed: nodesProcessed + 1,
               nodes_failed: nodesFailed,
-            }, { onConflict: "user_id,sequence_id" });
+            });
 
           return new Response(
             JSON.stringify({
@@ -6950,7 +6331,7 @@ Deno.serve(async (req) => {
               status: "waiting",
               updated_at: new Date().toISOString(),
               trigger_payload: {
-                ...(triggerContext || {}),
+                ...runContext,
                 instanceId: activeInstanceId,
                 waitingNodeId: node.id,
                 resumeNodeId: userInputNextNodeId,
@@ -6962,9 +6343,7 @@ Deno.serve(async (req) => {
             })
             .eq("id", workflowExecutionId);
 
-          await supabase
-            .from("sequence_executions")
-            .upsert({
+          await savePause({
               id: workflowExecutionId,
               user_id: userId,
               campaign_id: effectiveCampaignId,
@@ -6972,7 +6351,7 @@ Deno.serve(async (req) => {
               message_id: typedMessage?.id || null,
               current_node_id: userInputNextNodeId,
               trigger_context: {
-                ...(triggerContext || {}),
+                ...runContext,
                 instanceId: activeInstanceId,
                 waitingNodeId: node.id,
                 resumeNodeId: userInputNextNodeId,
@@ -6987,7 +6366,7 @@ Deno.serve(async (req) => {
               resume_at: null,
               nodes_processed: nodesProcessed + 1,
               nodes_failed: nodesFailed,
-            }, { onConflict: "user_id,sequence_id" });
+            });
 
           return new Response(
             JSON.stringify({
@@ -7000,12 +6379,19 @@ Deno.serve(async (req) => {
           );
         }
 
+        const nodeSendError = nodeSendResults.find(r => r.status === "failed");
+        if (nodeSendError && !firstNodeError) firstNodeError = nodeSendError.error || "Falha ao enviar a mensagem.";
         await logNodeExecution(supabase, {
           executionId: workflowExecutionId, userId, nodeId: node.id, nodeType: node.node_type,
-          status: nodeSendResults.some(r => r.status === "failed") ? "error" : "success", startedAt: nodeStartedAt,
-          input: node.config, output: { results: nodeSendResults },
+          status: nodeSendError ? "error" : "success", startedAt: nodeStartedAt,
+          input: node.config, output: { results: nodeSendResults }, error: nodeSendError?.error || null,
         });
 
+        if (nextActiveDestinations.length === 0 && errorOf(node.id)) {
+          currentNodeId = errorOf(node.id)!.target_node_id;
+          nodesProcessed++;
+          continue;
+        }
         activeDestinations = nextActiveDestinations;
         if (activeDestinations.length === 0) {
           console.log(`[ExecuteMessage] No active destinations left, stopping sequence`);
@@ -7015,8 +6401,7 @@ Deno.serve(async (req) => {
         // Advance to the next connected node — this branch handles every
         // "sendable" node type that fell through the specific-type checks
         // above (message/media/poll/buttons/list/etc).
-        const nextConn = connections.find(c => c.source_node_id === node.id && c.condition_path !== "timeout" && c.condition_path !== "error")
-          || connections.find(c => c.source_node_id === node.id);
+        const nextConn = nextOf(node.id);
         currentNodeId = nextConn ? nextConn.target_node_id : null;
         nodesProcessed++;
       }

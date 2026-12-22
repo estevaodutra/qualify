@@ -1,3 +1,4 @@
+import { UNSUPPORTED_VARIABLES } from "../../../supabase/functions/_shared/workflow-rules.ts";
 import { useState, useMemo, useEffect } from "react";
 import { 
   Braces, Plus, Search, X, ChevronRight, ChevronDown, RefreshCw
@@ -449,7 +450,16 @@ export function VariablePicker({ onSelect, isGroup, referencePayload, triggerNam
       }
     ];
 
-    return list;
+    // Variável que o motor não preenche não é oferecida (saía em branco para o cliente).
+    const personalizados = new Set([...leadCustomItems, ...dealCustomItems, ...companyCustomItems].map(item => item.value));
+    return list
+      .map(cat => ({
+        ...cat,
+        items: cat.items.filter(item =>
+          item.isApiInput || personalizados.has(item.value) || !UNSUPPORTED_VARIABLES.includes(item.value.replace(/[{}]/g, ""))
+        ),
+      }))
+      .filter(cat => cat.items.length > 0);
   }, [isGroup, triggerName, leadCustomItems, dealCustomItems, companyCustomItems]);
 
   // Filtragem pela busca

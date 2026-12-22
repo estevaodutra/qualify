@@ -10,13 +10,13 @@ import { Switch } from "@/components/ui/switch";
 import { Label } from "@/components/ui/label";
 import { SequenceVersionsDialog } from "./SequenceVersionsDialog";
 import { WorkflowWhatsAppPreviewModal } from "./WorkflowWhatsAppPreviewModal";
-import { useSequences } from "@/hooks/useSequences";
+import { useSaveSequenceVersion } from "@/hooks/useSequences";
 import {
   AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent,
   AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import {
-  ArrowLeft, Save, Play, Pause, Trash2, ZoomIn, ZoomOut, Maximize, LayoutGrid,
+  AlertTriangle, ArrowLeft, Save, Play, Pause, Trash2, ZoomIn, ZoomOut, Maximize, LayoutGrid,
   Loader2, Info, GitBranch, Copy, PenLine, History, Sliders, ArrowRight, Plus, MessageSquare, Settings, Clock,
   ChevronUp, ChevronDown, PhoneCall, Filter, Briefcase, User, Smartphone
 } from "lucide-react";
@@ -29,7 +29,10 @@ import { ExecutionsPanel } from "./executions/ExecutionsPanel";
 import { NodePalettePopover, NODE_PALETTE_DND_MIME } from "./NodePalettePopover";
 import { FloatingNodePicker } from "./FloatingNodePicker";
 import { buildTriggerSummary } from "./triggers/TriggerSummary";
-import { validateWorkflowActivation } from "@/lib/workflows/validateActivation";
+import { useQuery } from "@tanstack/react-query";
+import { validateWorkflow, type WorkflowIssue } from "@/lib/workflows/validateWorkflow";
+import { fetchWorkflowReferences } from "@/lib/workflows/fetchWorkflowReferences";
+import { WorkflowIssuesButton } from "./WorkflowIssuesButton";
 import { getNodeVisual, toNodeCategories, isActionSubType } from "./nodeDefinitions";
 import { formatDelayLabel, normalizeDelayConfig } from "@/lib/workflows/delay";
 import { TriggerTypeSelector } from "./triggers/TriggerTypeSelector";
@@ -100,7 +103,7 @@ export function UnifiedSequenceBuilder({
 }: UnifiedSequenceBuilderProps) {
   const { toast } = useToast();
   const { activeCompanyId } = useCompany();
-  const { saveVersion, isSavingVersion } = useSequences(sequenceId);
+  const { saveVersion, isSavingVersion } = useSaveSequenceVersion(sequenceId);
   const [localNodes, setLocalNodes] = useState<LocalNode[]>([]);
   const [localConnections, setLocalConnections] = useState<LocalConnection[]>([]);
   // Última versão de blocos/ligações, para que salvar um não grave a versão velha do outro
@@ -1115,20 +1118,53 @@ export function UnifiedSequenceBuilder({
     return () => canvas.removeEventListener("wheel", handleWheel);
   }, []);
 
+  // Checagem ao vivo: o erro aparece no bloco enquanto a pessoa monta, e não quando o fluxo já está no ar.
+  const [issuesOpen, setIssuesOpen] = useState(false);
+  const { data: workflowReferences, refetch: refetchReferences } = useQuery({
+    queryKey: ["workflow_references", activeCompanyId],
+    queryFn: () => fetchWorkflowReferences(activeCompanyId as string),
+    enabled: !!activeCompanyId,
+    staleTime: 60_000,
+  });
+  const workflowIssues = useMemo(
+    () => validateWorkflow(localNodes, localConnections, { sequenceId, references: workflowReferences }),
+    [localNodes, localConnections, sequenceId, workflowReferences]
+  );
+  const issuesByNode = useMemo(() => {
+    const map = new Map<string, WorkflowIssue[]>();
+    for (const issue of workflowIssues) {
+      if (issue.nodeId) map.set(issue.nodeId, [...(map.get(issue.nodeId) || []), issue]);
+    }
+    return map;
+  }, [workflowIssues]);
+  const openNodeEditor = (nodeId: string) => {
+    setMode("editor");
+    setIssuesOpen(false);
+    setSelectedNodeId(nodeId);
+    setEditingNodeId(nodeId);
+    setNodeEditorOpen(true);
+  };
+
   // Activating requires a valid flow (configured Start, no isolated nodes,
   // no invalid cycles, etc). Deactivating is always allowed, unconditionally --
   // the "turn it off" path must never be blocked by validation.
   const handleToggleActiveClick = async () => {
     if (!isActive) {
-      const result = validateWorkflowActivation(localNodes, localConnections);
-      if (!result.valid) {
+      // Cadastros podem ter mudado em outra tela (funil apagado, conexão caída).
+      const { data: references } = await refetchReferences();
+      const errors = validateWorkflow(localNodes, localConnections, { sequenceId, references: references || workflowReferences })
+        .filter(issue => issue.severity === "error");
+      if (errors.length > 0) {
+        setIssuesOpen(true);
         toast({
           title: "Não é possível ativar esta automação",
-          description: result.errors[0],
+          description: errors.length === 1 ? `${errors[0].label}: ${errors[0].message}` : `Há ${errors.length} erros para corrigir. Veja a lista no topo.`,
           variant: "destructive",
         });
         return;
       }
+      // Ativa o que está na tela, não a última versão gravada.
+      saveChangesDebounced.flush();
     }
     await onToggleActive();
   };
@@ -1146,12 +1182,15 @@ export function UnifiedSequenceBuilder({
     setAutoSaveStatus("saving");
     try {
       await onSave(sequenceName, localNodes, localConnections, localWorkflowConfig);
-      toast({ title: "Workflow salvo com sucesso!" });
+      const errorCount = workflowIssues.filter(issue => issue.severity === "error").length;
+      toast(errorCount > 0
+        ? { title: "Workflow salvo, mas com erros", description: `${errorCount === 1 ? "Há 1 erro" : `Há ${errorCount} erros`} de configuração. Veja a lista no topo.`, variant: "destructive" }
+        : { title: "Workflow salvo com sucesso!" });
       setAutoSaveStatus("saved");
       setTimeout(() => setAutoSaveStatus("idle"), 2000);
     } catch (error: any) {
       console.error("Save failed:", error);
-      const errorMsg = typeof error === 'object' ? JSON.stringify(error) : String(error);
+      const errorMsg = error?.message || (typeof error === 'object' ? JSON.stringify(error) : String(error));
       toast({ title: "Erro ao salvar", description: errorMsg, variant: "destructive" });
       setAutoSaveStatus("idle");
     } finally {
@@ -1179,6 +1218,7 @@ export function UnifiedSequenceBuilder({
   const handleRestoreVersion = (restoredNodes: any[], restoredConnections: any[]) => {
     setLocalNodes(restoredNodes);
     setLocalConnections(restoredConnections);
+    saveChangesDebounced(restoredNodes, restoredConnections, localWorkflowConfig, sequenceName);
     toast({ title: "Versão restaurada", description: "O fluxo foi revertido para a versão selecionada." });
   };
 
@@ -1268,6 +1308,14 @@ export function UnifiedSequenceBuilder({
              <Settings className="h-4 w-4" />
              Configurações
           </Button>
+          {!isLoading && localNodes.length > 0 && (
+            <WorkflowIssuesButton
+              issues={workflowIssues}
+              open={issuesOpen}
+              onOpenChange={setIssuesOpen}
+              onOpenNode={openNodeEditor}
+            />
+          )}
           <div className="flex items-center gap-2 h-9 px-3 rounded-xl border border-slate-200 bg-white shadow-sm hover:bg-slate-50 transition-colors">
             <Switch 
               checked={isActive} 
@@ -1563,6 +1611,8 @@ export function UnifiedSequenceBuilder({
                   const isGroupManagement = node.nodeType === "group_management";
                   const groupActions = (node.config.actions as any[]) || [];
 
+                  const nodeIssues = issuesByNode.get(node.id) || [];
+                  const nodeHasError = nodeIssues.some(issue => issue.severity === "error");
                   const isHovered = hoveredNodeId === node.id;
                   const showHoverToolbar = isHovered && !draggedNodeId && !isTrigger;
 
@@ -1597,9 +1647,26 @@ export function UnifiedSequenceBuilder({
                       }}
                       className={cn(
                         "rounded-xl border border-slate-200 bg-white shadow-[0_4px_12px_rgba(0,0,0,0.03)] flex flex-col transition-[border-color,box-shadow] duration-150 cursor-grab active:cursor-grabbing select-none p-4",
+                        nodeIssues.length > 0 && (nodeHasError ? "border-rose-300" : "border-amber-300"),
                         isSelected && "border-[#8A3CFF] ring-2 ring-[#8A3CFF]/10"
                       )}
                     >
+                      {nodeIssues.length > 0 && (
+                        <button
+                          type="button"
+                          onMouseDown={(e) => e.stopPropagation()}
+                          onClick={(e) => { e.stopPropagation(); openNodeEditor(node.id); }}
+                          title={nodeIssues.map(issue => issue.message).join("\n")}
+                          aria-label={`${nodeIssues.length} problema(s) neste bloco`}
+                          className={cn(
+                            "absolute -top-2.5 -left-2.5 z-30 h-6 min-w-6 px-1.5 rounded-full flex items-center justify-center gap-0.5 text-[10px] font-bold text-white shadow-sm",
+                            nodeHasError ? "bg-rose-500" : "bg-amber-500"
+                          )}
+                        >
+                          <AlertTriangle className="h-3 w-3" />
+                          {nodeIssues.length}
+                        </button>
+                      )}
                       {/* Hover-only floating toolbar (n8n-style): duplicate/delete, hidden during drag and while selected node's dialog owns focus */}
                       {showHoverToolbar && (
                         <div

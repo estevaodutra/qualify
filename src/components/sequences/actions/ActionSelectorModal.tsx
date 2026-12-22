@@ -4,6 +4,7 @@ import { Badge } from "@/components/ui/badge";
 import { ChevronRight, Zap, Search, Info, AlertTriangle } from "lucide-react";
 import { ACTION_CATEGORIES, ACTION_REGISTRY, ActionCategory, ActionDefinition } from "./actionRegistry";
 import { cn } from "@/lib/utils";
+import { isEngineAction } from "../../../../supabase/functions/_shared/workflow-rules.ts";
 
 interface ActionSelectorModalProps {
   open: boolean;
@@ -105,7 +106,9 @@ export const ActionSelectorModal: React.FC<ActionSelectorModalProps> = ({
                   availableActions.map((act) => (
                     <div
                       key={act.type}
+                      aria-disabled={!isEngineAction(act.type)}
                       onClick={() => {
+                        if (!isEngineAction(act.type)) return;
                         onSelectAction(act);
                         onOpenChange(false);
                       }}
@@ -113,7 +116,8 @@ export const ActionSelectorModal: React.FC<ActionSelectorModalProps> = ({
                         "group border rounded-xl p-3.5 transition-all cursor-pointer flex items-start justify-between gap-3",
                         act.isDestructive
                           ? "border-rose-100 hover:border-rose-300 bg-rose-50/20 hover:bg-rose-50/50"
-                          : "border-slate-100 hover:border-amber-200 hover:bg-amber-50/30"
+                          : "border-slate-100 hover:border-amber-200 hover:bg-amber-50/30",
+                        !isEngineAction(act.type) && "opacity-60 cursor-not-allowed"
                       )}
                     >
                       <div className="min-w-0 flex-1">
@@ -128,6 +132,11 @@ export const ActionSelectorModal: React.FC<ActionSelectorModalProps> = ({
                           >
                             {act.label}
                           </h4>
+                          {!isEngineAction(act.type) && (
+                            <Badge variant="outline" className="text-[9px] px-1.5 py-0 border-slate-200 text-slate-400">
+                              Em breve
+                            </Badge>
+                          )}
                           {act.isDestructive && (
                             <Badge className="bg-rose-500 text-white text-[9px] px-1.5 py-0 font-bold border-none shadow-none flex items-center gap-0.5">
                               <AlertTriangle className="h-2.5 w-2.5" /> Destrutiva
