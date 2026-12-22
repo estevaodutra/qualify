@@ -564,10 +564,12 @@ export function UnifiedNodeConfigPanel({
         if (!user) return;
 
         // Fetch custom fields
-        const { data: fields } = await supabase
+        let fieldsQuery = supabase
           .from("custom_fields_metadata")
           .select("*, custom_field_options(*)")
           .order("name", { ascending: true });
+        if (activeCompanyId) fieldsQuery = fieldsQuery.eq("company_id", activeCompanyId);
+        const { data: fields } = await fieldsQuery;
         if (fields) {
           const normalized = fields.map((f: any) => ({
             ...f,
@@ -1385,10 +1387,8 @@ export function UnifiedNodeConfigPanel({
                       <Select
                         value={assignment.mode || "queue"}
                         onValueChange={v => {
-                          updateAssignment("mode", v);
-                          updateAssignment("queueId", null);
-                          updateAssignment("operatorId", null);
-                          updateAssignment("departmentId", null);
+                          // Uma gravação só: em sequência, a última desfazia a troca do modo.
+                          updateConfig("assignment", { ...assignment, mode: v, queueId: null, operatorId: null, departmentId: null });
                         }}
                       >
                         <SelectTrigger className="w-full rounded-xl">
@@ -1677,7 +1677,6 @@ export function UnifiedNodeConfigPanel({
                         <Switch
                           checked={Boolean(currentConfig.mention_all ?? currentConfig.mentionAll ?? false)}
                           onCheckedChange={checked => {
-                            updateConfig("mention_all", checked);
                             updateMultipleConfigs({ mention_all: checked, mentionAll: checked });
                           }}
                         />
@@ -1753,7 +1752,6 @@ export function UnifiedNodeConfigPanel({
                     <Switch
                       checked={Boolean(currentConfig.mention_all ?? currentConfig.mentionAll ?? false)}
                       onCheckedChange={checked => {
-                        updateConfig("mention_all", checked);
                         updateMultipleConfigs({ mention_all: checked, mentionAll: checked });
                       }}
                     />
@@ -1839,7 +1837,6 @@ export function UnifiedNodeConfigPanel({
                     <Switch
                       checked={Boolean(currentConfig.mention_all ?? currentConfig.mentionAll ?? false)}
                       onCheckedChange={checked => {
-                        updateConfig("mention_all", checked);
                         updateMultipleConfigs({ mention_all: checked, mentionAll: checked });
                       }}
                     />
@@ -2260,97 +2257,78 @@ export function UnifiedNodeConfigPanel({
 
           {/* LIST */}
           {type === "list" && (() => {
-            if (isGroup) {
-              return (
-                <>
-                  <div className="space-y-2">
-                    <div className="flex items-center justify-between">
-                      <Label>Título</Label>
-                      <VariablePicker isGroup={isGroup} onSelect={(val) => { const current = (currentConfig.title as string) || ""; updateConfig("title", current + val); }} />
-                    </div>
-                    <Input placeholder="Menu Principal" value={(currentConfig.title as string) || ""} onChange={e => updateConfig("title", e.target.value)} />
-                  </div>
-                  <div className="space-y-2">
-                    <div className="flex items-center justify-between">
-                      <Label>Texto do Botão</Label>
-                      <VariablePicker isGroup={isGroup} onSelect={(val) => { const current = (currentConfig.buttonText as string) || ""; updateConfig("buttonText", current + val); }} />
-                    </div>
-                    <Input placeholder="Ver opções" value={(currentConfig.buttonText as string) || ""} onChange={e => updateConfig("buttonText", e.target.value)} />
-                  </div>
-                  <div className="space-y-2">
-                    <Label>Seções</Label>
-                    {((currentConfig.sections as { title: string; rows: { id: string; title: string; description: string }[] }[]) || []).map((section, sIdx) => (
-                      <div key={sIdx} className="border rounded-lg p-2 space-y-2">
-                        <Input placeholder="Título da seção" value={section.title} onChange={e => {
-                          const sections = JSON.parse(JSON.stringify(currentConfig.sections || []));
-                          sections[sIdx].title = e.target.value;
-                          updateConfig("sections", sections);
-                        }} />
-                        {section.rows.map((row, rIdx) => (
-                          <div key={rIdx} className="ml-2 space-y-1">
-                            <Input placeholder="Título do item" value={row.title} className="h-8 text-xs" onChange={e => {
-                              const sections = JSON.parse(JSON.stringify(currentConfig.sections || []));
-                              sections[sIdx].rows[rIdx].title = e.target.value;
-                              updateConfig("sections", sections);
-                            }} />
-                            <Input placeholder="Descrição (opcional)" value={row.description} className="h-8 text-xs" onChange={e => {
-                              const sections = JSON.parse(JSON.stringify(currentConfig.sections || []));
-                              sections[sIdx].rows[rIdx].description = e.target.value;
-                              updateConfig("sections", sections);
-                            }} />
-                          </div>
-                        ))}
-                        <Button variant="ghost" size="sm" className="h-6 w-full" onClick={() => {
-                          const sections = JSON.parse(JSON.stringify(currentConfig.sections || []));
-                          sections[sIdx].rows.push({ id: String(Date.now()), title: "", description: "" });
-                          updateConfig("sections", sections);
-                        }}>
-                          <Plus className="h-3 w-3 mr-1" /> Adicionar item
-                        </Button>
-                      </div>
-                    ))}
-                    <Button variant="outline" size="sm" className="w-full" onClick={() => {
-                      const sections = JSON.parse(JSON.stringify(currentConfig.sections || []));
-                      sections.push({ title: "", rows: [{ id: String(Date.now()), title: "", description: "" }] });
-                      updateConfig("sections", sections);
-                    }}>
-                      <Plus className="h-3 w-3 mr-1" /> Adicionar seção
-                    </Button>
-                  </div>
-                  <p className="text-xs text-muted-foreground">Configure seções e até 10 opções</p>
-                </>
-              );
-            } else {
-              return (
-                <>
-                  <div className="space-y-2">
+            return (
+              <>
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between">
                     <Label>Título</Label>
-                    <Input placeholder="Título da lista" value={(currentConfig.title as string) || ""} onChange={e => updateConfig("title", e.target.value)} />
+                    <VariablePicker isGroup={isGroup} onSelect={(val) => { const current = (currentConfig.title as string) || ""; updateConfig("title", current + val); }} />
                   </div>
-                  <div className="space-y-2">
-                    <Label>Texto do Botão</Label>
-                    <Input placeholder="Selecionar" value={(currentConfig.buttonText as string) || "Selecionar"} onChange={e => updateConfig("buttonText", e.target.value)} />
+                  <Input placeholder="Menu Principal" value={(currentConfig.title as string) || ""} onChange={e => updateConfig("title", e.target.value)} />
+                </div>
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between">
+                    <Label>Texto da mensagem</Label>
+                    <VariablePicker isGroup={isGroup} onSelect={(val) => { const current = (currentConfig.body as string) || ""; updateConfig("body", current + val); }} />
                   </div>
-                  <div className="space-y-2">
-                    <Label>Corpo da Mensagem</Label>
-                    <Textarea placeholder="Texto exibido antes da lista..." value={(currentConfig.body as string) || ""} onChange={e => updateConfig("body", e.target.value)} rows={3} />
-                  </div>
-                </>
-              );
-            }
+                  <Textarea placeholder="Texto exibido antes das opções..." value={(currentConfig.body as string) || ""} onChange={e => updateConfig("body", e.target.value)} rows={3} />
+                </div>
+                <div className="space-y-2">
+                  <Label>Seções</Label>
+                  {((currentConfig.sections as { title: string; rows: { id: string; title: string; description: string }[] }[]) || []).map((section, sIdx) => (
+                    <div key={sIdx} className="border rounded-lg p-2 space-y-2">
+                      <Input placeholder="Título da seção" value={section.title} onChange={e => {
+                        const sections = JSON.parse(JSON.stringify(currentConfig.sections || []));
+                        sections[sIdx].title = e.target.value;
+                        updateConfig("sections", sections);
+                      }} />
+                      {section.rows.map((row, rIdx) => (
+                        <div key={rIdx} className="ml-2 space-y-1">
+                          <Input placeholder="Título do item" value={row.title} className="h-8 text-xs" onChange={e => {
+                            const sections = JSON.parse(JSON.stringify(currentConfig.sections || []));
+                            sections[sIdx].rows[rIdx].title = e.target.value;
+                            updateConfig("sections", sections);
+                          }} />
+                          <Input placeholder="Descrição (opcional)" value={row.description} className="h-8 text-xs" onChange={e => {
+                            const sections = JSON.parse(JSON.stringify(currentConfig.sections || []));
+                            sections[sIdx].rows[rIdx].description = e.target.value;
+                            updateConfig("sections", sections);
+                          }} />
+                        </div>
+                      ))}
+                      <Button variant="ghost" size="sm" className="h-6 w-full" onClick={() => {
+                        const sections = JSON.parse(JSON.stringify(currentConfig.sections || []));
+                        sections[sIdx].rows.push({ id: String(Date.now()), title: "", description: "" });
+                        updateConfig("sections", sections);
+                      }}>
+                        <Plus className="h-3 w-3 mr-1" /> Adicionar item
+                      </Button>
+                    </div>
+                  ))}
+                  <Button variant="outline" size="sm" className="w-full" onClick={() => {
+                    const sections = JSON.parse(JSON.stringify(currentConfig.sections || []));
+                    sections.push({ title: "", rows: [{ id: String(Date.now()), title: "", description: "" }] });
+                    updateConfig("sections", sections);
+                  }}>
+                    <Plus className="h-3 w-3 mr-1" /> Adicionar seção
+                  </Button>
+                </div>
+                <p className="text-xs text-muted-foreground">O cliente recebe as opções como um menu numerado no texto da mensagem.</p>
+              </>
+            );
           })()}
 
-          {/* LOCATION - Group only */}
-          {type === "location" && isGroup && (
+          {/* LOCATION */}
+          {type === "location" && (
             <>
               <div className="grid grid-cols-2 gap-2">
                 <div className="space-y-2">
                   <Label>Latitude</Label>
-                  <Input type="number" step="any" placeholder="-23.5505" value={(currentConfig.latitude as string) || ""} onChange={e => updateConfig("latitude", e.target.value)} />
+                  <Input inputMode="decimal" placeholder="-23.5505" value={(currentConfig.latitude as string) || ""} onChange={e => updateConfig("latitude", e.target.value)} />
                 </div>
                 <div className="space-y-2">
                   <Label>Longitude</Label>
-                  <Input type="number" step="any" placeholder="-46.6333" value={(currentConfig.longitude as string) || ""} onChange={e => updateConfig("longitude", e.target.value)} />
+                  <Input inputMode="decimal" placeholder="-46.6333" value={(currentConfig.longitude as string) || ""} onChange={e => updateConfig("longitude", e.target.value)} />
                 </div>
               </div>
               <div className="space-y-2">
@@ -2364,8 +2342,8 @@ export function UnifiedNodeConfigPanel({
             </>
           )}
 
-          {/* CONTACT - Group only */}
-          {type === "contact" && isGroup && (
+          {/* CONTACT */}
+          {type === "contact" && (
             <>
               <div className="space-y-2">
                 <Label>Nome Completo</Label>
@@ -2386,8 +2364,8 @@ export function UnifiedNodeConfigPanel({
             </>
           )}
 
-          {/* EVENT - Group only */}
-          {type === "event" && isGroup && (
+          {/* EVENT */}
+          {type === "event" && (
             <>
               <div className="space-y-2">
                 <Label>Nome do Evento</Label>
@@ -2481,7 +2459,11 @@ export function UnifiedNodeConfigPanel({
               <div className="space-y-2">
                 <Label>Salvar resposta em</Label>
                 <Select
-                  value={(currentConfig.targetField as string) || ""}
+                  value={(() => {
+                    // Fluxos antigos gravaram o NOME do campo; a variável procura pela chave.
+                    const saved = (currentConfig.targetField as string) || "";
+                    return customFieldsMetadata.find(f => f.name === saved)?.key || saved;
+                  })()}
                   onValueChange={(val) => updateConfig("targetField", val)}
                 >
                   <SelectTrigger className="w-full bg-white">
@@ -2502,8 +2484,8 @@ export function UnifiedNodeConfigPanel({
                         <SelectGroup>
                           <SelectLabel>Campos Personalizados</SelectLabel>
                           {customFieldsMetadata.map(field => (
-                            <SelectItem key={field.id} value={field.name}>
-                              {field.label} ({field.type})
+                            <SelectItem key={field.id} value={field.key || field.name}>
+                              {field.label || field.name} ({field.type})
                             </SelectItem>
                           ))}
                         </SelectGroup>
@@ -3287,11 +3269,13 @@ export function UnifiedNodeConfigPanel({
                   <Select
                     value={recipientType}
                     onValueChange={(val) => {
-                      updateConfig("recipientType", val);
-                      if (val === "all" || val === "lead_owner") {
-                        updateConfig("departmentId", null);
-                        updateConfig("userId", null);
-                      }
+                      // Uma gravação só: chamadas seguidas partiam da configuração antiga e a última
+                      // desfazia a troca do destinatário.
+                      updateMultipleConfigs({
+                        recipientType: val,
+                        ...(val !== "department" ? { departmentId: null } : {}),
+                        ...(val !== "user" ? { userId: null } : {}),
+                      });
                     }}
                   >
                     <SelectTrigger className="text-xs">
@@ -4238,10 +4222,7 @@ export function UnifiedNodeConfigPanel({
                 <Select 
                   value={(currentConfig.statusType as string) || "text"} 
                   onValueChange={v => {
-                    updateConfig("statusType", v);
-                    if (v === "text") {
-                      updateConfig("url", "");
-                    }
+                    updateMultipleConfigs({ statusType: v, ...(v === "text" ? { url: "" } : {}) });
                   }}
                 >
                   <SelectTrigger className="rounded-xl border-border/40">
@@ -4319,116 +4300,11 @@ export function UnifiedNodeConfigPanel({
                 </>
               )}
 
-              {/* Scheduling Options */}
-              <div className="space-y-2 pt-3 border-t">
-                <Label>Envio / Agendamento</Label>
-                <Select 
-                  value={(currentConfig.scheduleType as string) || "now"} 
-                  onValueChange={v => updateConfig("scheduleType", v)}
-                >
-                  <SelectTrigger className="rounded-xl border-border/40">
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="now">Disparar agora</SelectItem>
-                    <SelectItem value="schedule">Agendar envio</SelectItem>
-                  </SelectContent>
-                </Select>
-              </div>
-
-              {((currentConfig.scheduleType as string) || "now") === "schedule" && (
-                <div className="space-y-3 p-3 rounded-xl bg-slate-50 border border-slate-100 animate-in fade-in slide-in-from-top-1 duration-150">
-                  <div className="space-y-1.5">
-                    <Label className="text-[10px] uppercase font-bold text-slate-400">Tipo de agendamento</Label>
-                    <Select 
-                      value={((currentConfig.scheduling as any)?.type as string) || "single"} 
-                      onValueChange={v => {
-                        const sched = (currentConfig.scheduling as any) || {};
-                        updateConfig("scheduling", { ...sched, type: v });
-                      }}
-                    >
-                      <SelectTrigger className="h-8 rounded-lg text-xs"><SelectValue /></SelectTrigger>
-                      <SelectContent>
-                        <SelectItem value="single">Único</SelectItem>
-                        <SelectItem value="recurrent">Recorrente</SelectItem>
-                      </SelectContent>
-                    </Select>
-                  </div>
-
-                  {((currentConfig.scheduling as any)?.type as string) === "recurrent" && (
-                    <div className="space-y-1.5">
-                      <Label className="text-[10px] uppercase font-bold text-slate-400">Recorrência</Label>
-                      <Select 
-                        value={((currentConfig.scheduling as any)?.recount as string) || "daily"} 
-                        onValueChange={v => {
-                          const sched = (currentConfig.scheduling as any) || {};
-                          updateConfig("scheduling", { ...sched, recount: v });
-                        }}
-                      >
-                        <SelectTrigger className="h-8 rounded-lg text-xs"><SelectValue /></SelectTrigger>
-                        <SelectContent>
-                          <SelectItem value="daily">Diário</SelectItem>
-                          <SelectItem value="weekly">Semanal</SelectItem>
-                          <SelectItem value="monthly">Dia do mês</SelectItem>
-                        </SelectContent>
-                      </Select>
-                    </div>
-                  )}
-
-                  <div className="space-y-1.5">
-                    <Label className="text-[10px] uppercase font-bold text-slate-400">Horários</Label>
-                    <div className="space-y-1">
-                      {(((currentConfig.scheduling as any)?.times as string[]) || ["12:00"]).map((time, idx) => (
-                        <div key={idx} className="flex items-center gap-1">
-                          <Input 
-                            type="time" 
-                            value={time} 
-                            onChange={e => {
-                              const sched = (currentConfig.scheduling as any) || {};
-                              const times = [...(sched.times || ["12:00"])];
-                              times[idx] = e.target.value;
-                              updateConfig("scheduling", { ...sched, times });
-                            }}
-                            className="h-8 rounded-lg text-xs"
-                          />
-                          {idx > 0 && (
-                            <Button 
-                              type="button" 
-                              variant="ghost" 
-                              size="icon" 
-                              onClick={() => {
-                                const sched = (currentConfig.scheduling as any) || {};
-                                const times = (sched.times || ["12:00"]).filter((_: any, i: any) => i !== idx);
-                                updateConfig("scheduling", { ...sched, times });
-                              }}
-                              className="h-8 w-8 text-destructive hover:bg-destructive/10"
-                            >
-                              <Trash2 className="h-3.5 w-3.5" />
-                            </Button>
-                          )}
-                        </div>
-                      ))}
-                      <Button 
-                        type="button" 
-                        variant="ghost" 
-                        size="sm" 
-                        onClick={() => {
-                          const sched = (currentConfig.scheduling as any) || {};
-                          const times = [...(sched.times || ["12:00"]), "12:00"];
-                          updateConfig("scheduling", { ...sched, times });
-                        }}
-                        className="text-[10px] h-6 px-2 hover:bg-slate-100 text-[#8A3CFF] font-semibold"
-                      >
-                        + Adicionar horário
-                      </Button>
-                    </div>
-                  </div>
-                </div>
-              )}
+              <p className="text-xs text-muted-foreground pt-3 border-t">
+                O status é publicado quando o fluxo chega neste bloco. Para publicar em um horário, use o gatilho Agendado ou um bloco de Delay antes.
+              </p>
             </>
           )}
-
-
 
           {/* WEBHOOK FORWARD */}
           {node.nodeType === "webhook_forward" && (

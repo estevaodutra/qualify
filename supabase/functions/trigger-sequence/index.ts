@@ -384,6 +384,9 @@ Deno.serve(async (req) => {
       destinationPhone = String(destinationPhone).replace(/\D/g, "");
     }
 
+    // Declarado antes do uso: em fluxos sem destinationMode, ler antes do const derrubava a função inteira.
+    const selectedGroupJids = (triggerConfig as Record<string, unknown>).selectedGroupJids as string[] | undefined;
+
     const isGroupMode = triggerConfig.destinationMode === "groups" || 
                         (triggerConfig.destinationMode !== "individual" && triggerConfig.destinationMode !== "private" && (
                           triggerConfig.isGroup === true ||
@@ -492,7 +495,6 @@ Deno.serve(async (req) => {
     }
 
     const groupScope = (triggerConfig as Record<string, unknown>).groupScope as "all" | "selected" | undefined;
-    const selectedGroupJids = (triggerConfig as Record<string, unknown>).selectedGroupJids as string[] | undefined;
 
     const shouldSendToGroup = isGroupMode && !triggerConfig.sendPrivate;
     let targetGroups: { group_jid: string; group_name: string | null; instance_id: string | null }[] = [];
@@ -510,6 +512,9 @@ Deno.serve(async (req) => {
         }
         return undefined;
       };
+
+      const getNestedProp = (obj: any, path: string): any =>
+        path.split(".").reduce((current: any, part) => (current === undefined || current === null ? undefined : current[part]), obj);
 
       // Helper para resolver variáveis de template tipo {{body.data.reseller.custom_fields.link_do_grupo}}
       const resolveTplFromPayload = (tpl: string): string | null => {

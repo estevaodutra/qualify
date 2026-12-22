@@ -476,7 +476,7 @@ Deno.serve(async (req) => {
         company_id: companyId,
         user_id: targetUserId,
         instance_id: instance.id,
-        contact_name: subject || groupJid,
+        contact_name: finalName,
         contact_phone: groupJid,
       });
 

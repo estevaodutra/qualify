@@ -4,6 +4,7 @@ import { useAuth } from "@/contexts/AuthContext";
 import { useCompany } from "@/contexts/CompanyContext";
 import { toast } from "sonner";
 import { validateWorkflowActivation } from "@/lib/workflows/validateActivation";
+import { fetchWorkflowReferences } from "@/lib/workflows/fetchWorkflowReferences";
 
 export type WorkflowSourceType =
   | "dispatch_sequence" | "group_sequence" | "context_campaign" | "pirate_campaign" | "call_campaign";
@@ -207,7 +208,7 @@ export function useWorkflowDefinitions(filters?: { folderId?: string | null; sta
       // 1. Fetch workflow definition to get source_type, source_id, and name
       const { data: wf, error: fetchErr } = await supabase
         .from("workflow_definitions" as any)
-        .select("name, source_type, source_id")
+        .select("name, source_type, source_id, company_id")
         .eq("id", id)
         .maybeSingle();
       if (fetchErr) throw fetchErr;
@@ -218,11 +219,13 @@ export function useWorkflowDefinitions(filters?: { folderId?: string | null; sta
 
       // 2. If activating a sequence, validate it first
       if (isActivating && (typedWf.source_type === "group_sequence" || typedWf.source_type === "dispatch_sequence")) {
-        const [{ data: dbNodes }, { data: dbEdges }] = await Promise.all([
+        const [{ data: dbNodes, error: nodesError }, { data: dbEdges, error: edgesError }] = await Promise.all([
           supabase.from("sequence_nodes" as any).select("*").eq("sequence_id", typedWf.source_id),
           supabase.from("sequence_connections" as any).select("*").eq("sequence_id", typedWf.source_id),
         ]);
 
+        if (nodesError) throw nodesError;
+        if (edgesError) throw edgesError;
         if (!dbNodes || dbNodes.length === 0) {
           throw new Error("Esta automação ainda não possui blocos configurados.");
         }
@@ -237,26 +240,31 @@ export function useWorkflowDefinitions(filters?: { folderId?: string | null; sta
         }));
 
         const localConnections = (dbEdges || []).map((e: any) => ({
-          id: e.id,
           sourceNodeId: e.source_node_id,
           targetNodeId: e.target_node_id,
-          sourceHandle: e.source_handle,
-          targetHandle: e.target_handle,
+          conditionPath: e.condition_path || undefined,
         }));
 
-        const validation = validateWorkflowActivation(localNodes, localConnections);
+        const companyId = typedWf.company_id || activeCompanyId;
+        const references = companyId ? await fetchWorkflowReferences(companyId) : undefined;
+        const validation = validateWorkflowActivation(localNodes, localConnections, { sequenceId: typedWf.source_id, references });
         if (!validation.valid) {
-          throw new Error(validation.errors[0] || "Não é possível ativar esta automação.");
+          const others = validation.errors.length - 1;
+          throw new Error(
+            validation.errors[0] + (others > 0 ? ` (e mais ${others} ${others === 1 ? "erro" : "erros"}; abra o fluxo para ver a lista)` : "")
+          );
         }
       }
 
       // 3. Update the underlying source
       try {
         if (typedWf.source_type === "group_sequence" || typedWf.source_type === "dispatch_sequence") {
-          await supabase
+          // Sem checar o erro, a biblioteca mostrava "Ativo" com o fluxo desligado.
+          const { error: activeError } = await supabase
             .from("message_sequences" as any)
             .update({ active: isActivating, updated_at: new Date().toISOString() })
             .eq("id", typedWf.source_id);
+          if (activeError) throw activeError;
 
           if (typedWf.source_type === "dispatch_sequence") {
             await supabase
@@ -290,6 +298,7 @@ export function useWorkflowDefinitions(filters?: { folderId?: string | null; sta
         }
       } catch (sourceErr) {
         console.warn("[updateStatus] Erro ao sincronizar fonte do workflow:", sourceErr);
+        throw sourceErr;
       }
 
       // 4. Update workflow_definitions record

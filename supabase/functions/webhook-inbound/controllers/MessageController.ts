@@ -216,16 +216,19 @@ export async function processMessageEvent(
         // Update lead core or custom field if target_field is configured
         let isNameField = false;
         let leadIdToUpdate = pendingInput.lead_id;
+        // Chave do campo personalizado: fluxos antigos gravaram o NOME do campo, e a variável lê pela chave.
+        let customFieldKey: string | null = null;
 
         if (pendingInput.target_field) {
           if (!leadIdToUpdate && cleanPhone) {
             const suffix = cleanPhone.slice(-8);
-            const { data: leadFound } = await supabase
+            let leadQuery = supabase
               .from("leads")
               .select("id")
-              .or(`phone.eq.${cleanPhone},phone.ilike.%${suffix}`)
-              .limit(1)
-              .maybeSingle();
+              .or(`phone.eq.${cleanPhone},phone.ilike.%${suffix}`);
+            // O mesmo telefone pode ser lead de outra empresa.
+            if (pendingInput.company_id) leadQuery = leadQuery.eq("company_id", pendingInput.company_id);
+            const { data: leadFound } = await leadQuery.limit(1).maybeSingle();
             if (leadFound) leadIdToUpdate = leadFound.id;
           }
 
@@ -236,6 +239,18 @@ export async function processMessageEvent(
           const isDocumentField = ["document", "cpf", "cnpj", "documento"].includes(lowerField);
           const isCompanyField = ["company_name", "empresa", "company"].includes(lowerField);
           const isWebsiteField = ["website", "site"].includes(lowerField);
+
+          const isCoreField = isNameField || isEmailField || isDocumentField || isCompanyField || isWebsiteField;
+          if (!isCoreField && pendingInput.company_id) {
+            const { data: fieldMeta } = await supabase
+              .from("custom_fields_metadata")
+              .select("key")
+              .eq("company_id", pendingInput.company_id)
+              .eq("name", rawField)
+              .limit(1)
+              .maybeSingle();
+            customFieldKey = fieldMeta?.key || null;
+          }
 
           let coreFieldToUpdate: string | null = null;
           if (isNameField) {
@@ -248,7 +263,7 @@ export async function processMessageEvent(
           else if (isCompanyField) coreFieldToUpdate = "company_name";
           else if (isWebsiteField) coreFieldToUpdate = "website";
 
-          if (leadIdToUpdate) {
+          if (leadIdToUpdate && (coreFieldToUpdate || !isCoreField)) {
             if (coreFieldToUpdate) {
               await supabase.from("leads").update({
                 [coreFieldToUpdate]: effectiveResponseText,
@@ -259,7 +274,7 @@ export async function processMessageEvent(
               const { data: l } = await supabase.from("leads").select("custom_fields").eq("id", leadIdToUpdate).maybeSingle();
               const existingCustom = (l?.custom_fields as Record<string, any>) || {};
               await supabase.from("leads").update({
-                custom_fields: { ...existingCustom, [rawField]: effectiveResponseText },
+                custom_fields: { ...existingCustom, [customFieldKey || rawField]: effectiveResponseText },
                 updated_at: new Date().toISOString()
               }).eq("id", leadIdToUpdate);
               console.log(`[MessageController] Updated custom_fields.${rawField} = "${effectiveResponseText}" on lead ${leadIdToUpdate}`);
@@ -290,7 +305,7 @@ export async function processMessageEvent(
 
         const successConn = (connections || []).find((c: any) => 
           c.condition_path !== "timeout" && c.condition_path !== "error"
-        ) || (connections || [])[0];
+        );
 
         let nextNodeId = successConn?.target_node_id || null;
 
@@ -397,6 +412,7 @@ export async function processMessageEvent(
                   customFields: {
                     ...(basePayload.customFields || {}),
                     ...(pendingInput.target_field ? { [pendingInput.target_field]: effectiveResponseText } : {}),
+                    ...(customFieldKey ? { [customFieldKey]: effectiveResponseText } : {}),
                     ...(isNameField && !isMediaOnly && trimmedText ? { name: trimmedText, nome: trimmedText } : {}),
                   },
                 }
@@ -407,6 +423,18 @@ export async function processMessageEvent(
           } catch (resumeErr) {
             console.error("[MessageController] Error triggering resume sequence:", resumeErr);
           }
+        } else if (pendingInput.execution_id) {
+          // Respondeu e não há bloco depois da pergunta: o fluxo terminou. Se ficasse "aguardando", o
+          // agendador seguiria pelo caminho de "sem resposta" mesmo com a resposta recebida.
+          const finishedAt = new Date().toISOString();
+          await Promise.allSettled([
+            supabase.from("workflow_executions")
+              .update({ status: "success", finished_at: finishedAt, updated_at: finishedAt })
+              .eq("id", pendingInput.execution_id).neq("status", "cancelled"),
+            supabase.from("sequence_executions")
+              .update({ status: "completed", updated_at: finishedAt })
+              .eq("id", pendingInput.execution_id).eq("status", "paused"),
+          ]);
         }
       }
     } catch (userInputErr) {

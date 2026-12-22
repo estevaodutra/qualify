@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/button";
 import { Search, ChevronDown, Check, Type, Hash, Calendar, ToggleLeft, List } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { QuickCreateCustomFieldDialog } from "./QuickCreateCustomFieldDialog";
+import { resolveMappingDestination } from "../../../../../supabase/functions/_shared/workflow-rules.ts";
 
 interface FieldItem {
   id: string;
@@ -167,7 +168,10 @@ export function DestinationFieldSelector({ value, onChange, customFields = [], o
       if (cf.category === "company") cats.find(c => c.id === "custom_company")?.fields.push(fieldItem);
     });
 
-    return cats;
+    // Só oferece destino que o motor sabe gravar; os outros eram ignorados na execução sem avisar.
+    return cats
+      .map(cat => ({ ...cat, fields: cat.fields.filter(f => resolveMappingDestination(f.id) !== null) }))
+      .filter(cat => cat.fields.length > 0 || cat.id.startsWith("custom_") || cat.id === "variables");
   }, [customFields]);
 
   const filteredCategories = useMemo(() => {

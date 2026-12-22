@@ -134,28 +134,6 @@ export function useSequences(campaignId: string | undefined) {
     enabled: !!campaignId,
   });
 
-  return { sequences, isLoading, error, refetch };
-}
-
-export function useAllSequences() {
-  const { activeCompanyId } = useCompany();
-
-  const { data: sequences = [], isLoading, error, refetch } = useQuery({
-    queryKey: ["message_sequences", "all", activeCompanyId],
-    queryFn: async () => {
-      if (!activeCompanyId) return [];
-      const { data, error } = await supabase
-        .from("message_sequences")
-        .select("*")
-        .eq("company_id", activeCompanyId)
-        .order("created_at", { ascending: false });
-
-      if (error) throw error;
-      return (data as DbSequence[]).map(transformSequence);
-    },
-    enabled: !!activeCompanyId,
-  });
-
   const createSequenceMutation = useMutation({
     mutationFn: async (sequence: {
       name: string;
@@ -355,6 +333,28 @@ export function useAllSequences() {
   };
 }
 
+export function useAllSequences() {
+  const { activeCompanyId } = useCompany();
+
+  const { data: sequences = [], isLoading, error, refetch } = useQuery({
+    queryKey: ["message_sequences", "all", activeCompanyId],
+    queryFn: async () => {
+      if (!activeCompanyId) return [];
+      const { data, error } = await supabase
+        .from("message_sequences")
+        .select("*")
+        .eq("company_id", activeCompanyId)
+        .order("created_at", { ascending: false });
+
+      if (error) throw error;
+      return (data as DbSequence[]).map(transformSequence);
+    },
+    enabled: !!activeCompanyId,
+  });
+
+  return { sequences, isLoading, error, refetch };
+}
+
 export function useSequenceNodes(sequenceId: string | undefined) {
   const { toast } = useToast();
   const queryClient = useQueryClient();
@@ -525,11 +525,18 @@ export function useSequenceNodes(sequenceId: string | undefined) {
         .maybeSingle();
       const companyId = (parentSequence as any)?.company_id ?? null;
 
-      // Delete existing connections
-      await supabase
+      // Guarda as ligações atuais: se a gravação das novas falhar, elas voltam (antes o fluxo ficava sem nenhuma).
+      const { data: previousConnections, error: previousError } = await supabase
+        .from("sequence_connections")
+        .select("*")
+        .eq("sequence_id", sequenceId);
+      if (previousError) throw previousError;
+
+      const { error: clearError } = await supabase
         .from("sequence_connections")
         .delete()
         .eq("sequence_id", sequenceId);
+      if (clearError) throw clearError;
 
       // Only keep connections whose endpoints were actually persisted as real nodes
       const validConnections = connectionsToSave.filter(
@@ -561,7 +568,13 @@ export function useSequenceNodes(sequenceId: string | undefined) {
             condition_path: conn.conditionPath || null,
           })));
 
-        if (error) throw error;
+        if (error) {
+          if (previousConnections && previousConnections.length > 0) {
+            const { error: restoreError } = await supabase.from("sequence_connections").insert(previousConnections);
+            if (restoreError) console.error("[saveConnections] Falha ao restaurar as ligações anteriores:", restoreError.message);
+          }
+          throw error;
+        }
       }
     },
     onSuccess: () => {
@@ -571,6 +584,20 @@ export function useSequenceNodes(sequenceId: string | undefined) {
       toast({ title: "Erro", description: error.message, variant: "destructive" });
     },
   });
+
+  return {
+    nodes,
+    connections,
+    isLoading: nodesLoading || connectionsLoading,
+    saveNodes: saveNodesMutation.mutateAsync,
+    saveConnections: saveConnectionsMutation.mutateAsync,
+    isSaving: saveNodesMutation.isPending || saveConnectionsMutation.isPending,
+  };
+}
+
+export function useSaveSequenceVersion(sequenceId: string | undefined) {
+  const { toast } = useToast();
+  const queryClient = useQueryClient();
 
   const saveVersionMutation = useMutation({
     mutationFn: async ({
@@ -610,16 +637,7 @@ export function useSequenceNodes(sequenceId: string | undefined) {
     }
   });
 
-  return {
-    nodes,
-    connections,
-    isLoading: nodesLoading || connectionsLoading,
-    saveNodes: saveNodesMutation.mutateAsync,
-    saveConnections: saveConnectionsMutation.mutateAsync,
-    isSaving: saveNodesMutation.isPending || saveConnectionsMutation.isPending,
-    saveVersion: saveVersionMutation.mutateAsync,
-    isSavingVersion: saveVersionMutation.isPending,
-  };
+  return { saveVersion: saveVersionMutation.mutateAsync, isSavingVersion: saveVersionMutation.isPending };
 }
 
 export function useSequenceVersions(sequenceId: string | undefined) {

@@ -172,13 +172,13 @@ export async function sendWhatsAppMessage(payload: StandardizedPayload | any): P
       endpoint = "/send-location";
       body.latitude = config.latitude;
       body.longitude = config.longitude;
-      body.title = config.title || "";
+      body.title = config.title || config.name || "";
       body.address = config.address || "";
       break;
 
     case "message.send_contact":
       endpoint = "/send-contact";
-      body.contactName = config.contactName || config.name || "";
+      body.contactName = config.contactName || config.fullName || config.name || "";
       body.contactPhone = config.contactPhone || config.phone || "";
       break;
 
@@ -202,7 +202,7 @@ export async function sendWhatsAppMessage(payload: StandardizedPayload | any): P
       break;
 
     case "message.send_list":
-      endpoint = "/send-option-list";
+      endpoint = "/send-list";
       body.message = config.text || config.content || "";
       body.title = config.title || "";
       body.buttonText = config.buttonText || "Opções";
@@ -223,6 +223,7 @@ export async function sendWhatsAppMessage(payload: StandardizedPayload | any): P
       body.options = (Array.isArray(config.options) ? config.options : []).map((opt: any) =>
         typeof opt === "string" ? opt : (opt?.label || String(opt || ""))
       );
+      body.multipleAnswers = Boolean(config.multiSelect);
       break;
 
     case "message.send_reaction":
@@ -305,11 +306,24 @@ export async function sendWhatsAppMessage(payload: StandardizedPayload | any): P
       body.description = config.description || "";
       break;
 
+    case "group.update_settings":
+      // Sem este caso, o bloco caía no envio de texto e mandava uma mensagem vazia para o grupo.
+      endpoint = "/update-group-settings";
+      body = {
+        phone: target || config.groupJid || "",
+        adminOnlyMessage: Boolean(config.adminOnlyMessage),
+        adminOnlyEditInfo: Boolean(config.adminOnlyEditInfo),
+        adminOnlySettings: Boolean(config.adminOnlyEditInfo),
+        approvalMode: Boolean(config.approvalMode),
+        locked: Boolean(config.locked),
+      };
+      break;
+
     case "group.add_participant":
       endpoint = "/update-group-members";
       body = {
         phone: target,
-        phones: config.phones || [config.phone],
+        phones: (config.phones || [config.phone]).filter(Boolean),
         action: "ADD",
       };
       break;
@@ -318,7 +332,7 @@ export async function sendWhatsAppMessage(payload: StandardizedPayload | any): P
       endpoint = "/update-group-members";
       body = {
         phone: target,
-        phones: config.phones || [config.phone],
+        phones: (config.phones || [config.phone]).filter(Boolean),
         action: "REMOVE",
       };
       break;
@@ -327,7 +341,7 @@ export async function sendWhatsAppMessage(payload: StandardizedPayload | any): P
       endpoint = "/update-group-members";
       body = {
         phone: target,
-        phones: config.phones || [config.phone],
+        phones: (config.phones || [config.phone]).filter(Boolean),
         action: "PROMOTE",
       };
       break;
@@ -336,7 +350,7 @@ export async function sendWhatsAppMessage(payload: StandardizedPayload | any): P
       endpoint = "/update-group-members";
       body = {
         phone: target,
-        phones: config.phones || [config.phone],
+        phones: (config.phones || [config.phone]).filter(Boolean),
         action: "DEMOTE",
       };
       break;
