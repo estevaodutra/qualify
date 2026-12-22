@@ -151,6 +151,15 @@ describe("cadastros que não existem mais", () => {
     expect(check(own("i1"), refs)).toEqual([]);
     expect(check(own("default"), refs)).toEqual([]);
   });
+  it("confere o destino digitado e aceita variável", () => {
+    const to = (customDestination: string) => { const n = text("Oi"); return { ...n, config: { ...n.config, customDestination } }; };
+    for (const ok of ["", "120363012345678901", "120363012345678901@g.us", "5511999998888", "5511999998888-1600000000", "{{data.id_grupo}}"]) {
+      expect(check(to(ok), refs), ok).toEqual([]);
+    }
+    for (const bad of ["Grupo Vendas", "@g.us", "1203", "99998888", "https://chat.whatsapp.com/abc"]) {
+      expect(check(to(bad), refs), bad).toHaveLength(1);
+    }
+  });
   it("conexão desligada e fluxo inativo só avisam", () => {
     expect(check(node("action", { actionType: "channel_select", instanceId: "i2" }), refs, "warning")[0]).toContain("Suporte");
     expect(check(node("trigger_workflow", { targetWorkflowId: "w2" }), refs)).toEqual([]);

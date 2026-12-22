@@ -16,6 +16,8 @@ import {
   extractVariables,
   hasVariable,
   isEngineAction,
+  nodeCustomDestination,
+  parseMessageDestination,
   resolveMappingDestination,
 } from "../../../supabase/functions/_shared/workflow-rules.ts";
 import { normalizeDelayConfig } from "./delay";
@@ -560,6 +562,11 @@ export function validateWorkflow(
       continue;
     }
     checkNode(node);
+    const destination = node.nodeType === "content" ? nodeCustomDestination(node.config) : "";
+    if (destination && !hasVariable(destination)) {
+      const parsed = parseMessageDestination(destination);
+      if (parsed.ok === false) report("error", node, `destino da mensagem: ${parsed.reason}`);
+    }
     // Qualquer bloco pode ter a sua própria conexão.
     const instanceIds = Array.isArray(node.config.instanceIds) ? node.config.instanceIds : [];
     new Set([node.config.instanceId, ...instanceIds]).forEach((id) => checkInstance(node, id));

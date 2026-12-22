@@ -18,6 +18,9 @@ export function isGroupTarget(value: string | null | undefined): boolean {
 }
 
 export function toGroupJid(value: string): string {
+  // Grupos antigos têm hífen no ID (telefone-data de criação); sem ele o WhatsApp não acha o grupo.
+  const oldGroup = String(value || "").trim().match(/^(\d{10,15}-\d{9,11})(@g\.us)?$/);
+  if (oldGroup) return `${oldGroup[1]}@g.us`;
   const digits = String(value || "").replace("-group", "").replace("@g.us", "").replace(/\D/g, "");
   return `${digits}@g.us`;
 }

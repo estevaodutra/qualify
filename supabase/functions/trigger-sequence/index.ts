@@ -1,5 +1,6 @@
 // deploy: 2026-05-13
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
+import { isDefaultGroupVariable, nodeCustomDestination, parseMessageDestination } from "../_shared/workflow-rules.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -72,6 +73,20 @@ function applyFieldMappings(
   return customFields;
 }
 
+const json = (body: unknown, status = 200) =>
+  new Response(JSON.stringify(body), { status, headers: { ...corsHeaders, "Content-Type": "application/json" } });
+
+/** Janela em que o MESMO conteúdo reenviado por um sistema externo conta como repetição. */
+const REPEATED_REQUEST_MS = 10_000;
+
+async function sha256(text: string): Promise<string> {
+  const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+  return Array.from(new Uint8Array(hash)).map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+/** Blocos cujo resultado volta na resposta do webhook: só com eles quem chamou precisa esperar o fluxo. */
+const RESPONDING_NODES = ["webhook_response", "create_group", "group_create"];
+
 Deno.serve(async (req) => {
   // Handle CORS preflight
   if (req.method === "OPTIONS") {
@@ -87,17 +102,19 @@ Deno.serve(async (req) => {
     
     // Parse the incoming payload first
     let payload: Record<string, unknown> = {};
-    try {
-      const bodyText = await req.text();
-      if (bodyText) {
-        payload = JSON.parse(bodyText);
+    const bodyText = await req.text();
+    let bodyProblem: string | null = null;
+    if (bodyText.trim()) {
+      try {
+        let parsed = JSON.parse(bodyText);
+        // O N8N pode mandar o item dentro de uma lista.
+        if (Array.isArray(parsed)) parsed = parsed.length === 1 ? parsed[0] : { items: parsed };
+        if (parsed && typeof parsed === "object") payload = parsed;
+        else bodyProblem = "Os dados recebidos não são um objeto JSON.";
+      } catch (parseError) {
+        console.error("[TriggerSequence] Failed to parse JSON payload:", parseError);
+        bodyProblem = "Os dados recebidos não são um JSON válido.";
       }
-    } catch (parseError) {
-      console.error("[TriggerSequence] Failed to parse JSON payload:", parseError);
-      return new Response(
-        JSON.stringify({ error: "Invalid JSON payload" }),
-        { status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" } }
-      );
     }
 
     // Extract sequence ID from URL path, search params, or payload
@@ -169,6 +186,37 @@ Deno.serve(async (req) => {
         JSON.stringify({ error: "Sequence is not active", sequenceId }),
         { status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" } }
       );
+    }
+
+    // Sistema externo (N8N etc.): a recusa só acontece com o fluxo inexistente ou desligado (acima). Daqui em
+    // diante o recebimento é confirmado e o que der errado aparece na aba Execuções do fluxo.
+    const fromN8n = /n8n|axios/i.test(req.headers.get("user-agent") || "");
+    const isInternalCall = (!fromN8n && req.headers.get("authorization") === `Bearer ${supabaseServiceKey}`)
+      || !!payload.triggerContext || !!payload.resumedExecution || !!payload.startFromNodeId || isManualTest;
+
+    const recordFailure = async (message: string, context: Record<string, unknown> = {}) => {
+      if (payload.resumedExecution || payload.executionId || payload.startFromNodeId) return;
+      const now = new Date().toISOString();
+      const { error } = await supabase.from("workflow_executions").insert({
+        user_id: typedSequence.user_id,
+        campaign_id: typedSequence.group_campaign_id || typedSequence.id,
+        sequence_id: typedSequence.id,
+        sequence_type: "message",
+        status: "error",
+        trigger_type: "webhook",
+        trigger_payload: { ...context, webhookPayload: { received_at: now, method: req.method, body: bodyProblem ? { texto_recebido: bodyText.slice(0, 5000) } : payload } },
+        started_at: now,
+        finished_at: now,
+        duration_ms: 0,
+        error_message: message,
+      });
+      if (error) console.error("[TriggerSequence] Não foi possível registrar a falha:", error);
+    };
+
+    const runSequence = async (): Promise<Response> => {
+    if (bodyProblem) {
+      await recordFailure(bodyProblem);
+      return json({ error: bodyProblem }, 400);
     }
 
     // Fetch the legacy campaign for backwards compatibility (fallback instance_id)
@@ -251,7 +299,39 @@ Deno.serve(async (req) => {
     // Prevent the same sequence from firing multiple times within 15 seconds.
     // Chained workflow executions and explicit skipDedupe bypass this guard.
     const isChainedTrigger = !!payload.skipDedupe || !!(payload.triggerContext as any)?.parentWorkflowId;
-    if (!isChainedTrigger) {
+    if (!isInternalCall && !payload.skipDedupe) {
+      // Sistema externo: só o mesmo conteúdo repetido é duplicado. Antes, sem telefone nem grupo nos dados,
+      // QUALQUER disparo em 30 s era descartado: o segundo pedido sumia.
+      try {
+        const requestHash = await sha256(`${url.search}|${bodyText}`);
+        const { data: repeated } = await supabase
+          .from("sequence_executions")
+          .select("id")
+          .eq("sequence_id", typedSequence.id)
+          .eq("trigger_context->>requestHash", requestHash)
+          .gte("created_at", new Date(Date.now() - REPEATED_REQUEST_MS).toISOString())
+          .limit(1);
+        if (repeated && repeated.length > 0) {
+          console.log(`[TriggerSequence] Mesmo conteúdo recebido agora há pouco para ${typedSequence.id}; ignorado.`);
+          return json({ success: true, deduplicated: true, message: "Sequence already triggered recently" });
+        }
+        // Também é o que o botão "Capturar Último Disparo" lê: guarda os dados recebidos.
+        await supabase.from("sequence_executions").insert({
+          sequence_id: typedSequence.id,
+          campaign_id: typedCampaign.id || typedSequence.id,
+          user_id: typedSequence.user_id,
+          status: "processing",
+          trigger_context: { requestHash, webhookPayload: { body: payload } },
+          destinations: [],
+          nodes_data: [],
+          nodes_processed: 0,
+          nodes_failed: 0,
+          current_node_index: 0,
+        });
+      } catch (dedupeErr) {
+        console.warn("[TriggerSequence] Deduplication check failed (non-fatal):", dedupeErr);
+      }
+    } else if (!isChainedTrigger) {
       try {
         const dedupeWindow = new Date(Date.now() - 30000).toISOString();
         const rawTargetPhone = (payload.phone as string) || (payload.senderPhone as string) || (payload.from_phone as string) || (payload.triggerContext as any)?.respondentPhone;
@@ -498,6 +578,8 @@ Deno.serve(async (req) => {
 
     const shouldSendToGroup = isGroupMode && !triggerConfig.sendPrivate;
     let targetGroups: { group_jid: string; group_name: string | null; instance_id: string | null }[] = [];
+    // Todos os blocos de mensagem têm destino próprio: uma execução só, e cada bloco resolve o seu.
+    let everyMessageHasDestination = false;
 
     if (shouldSendToGroup) {
       // Helper para buscar chaves recursivamente em payloads aninhados
@@ -540,19 +622,20 @@ Deno.serve(async (req) => {
       try {
         const { data: allSeqNodes } = await supabase
           .from("sequence_nodes")
-          .select("config")
+          .select("config, node_type")
           .eq("sequence_id", typedSequence.id);
 
-        if (allSeqNodes && allSeqNodes.length > 0) {
-          for (const sn of allSeqNodes) {
-            const destTpl = (sn.config?.customDestination || sn.config?.targetDestination || "") as string;
-            if (destTpl && typeof destTpl === "string" && destTpl.trim()) {
-              const resolved = resolveTplFromPayload(destTpl);
-              if (resolved && (resolved.includes("@g.us") || resolved.replace(/\D/g, "").startsWith("1203") || resolved.replace(/\D/g, "").length >= 16)) {
-                nodeSpecifiedGroup = resolved;
-                break;
-              }
-            }
+        const messageNodes = (allSeqNodes || []).filter((sn: any) => sn.node_type === "content");
+        everyMessageHasDestination = messageNodes.length > 0 && messageNodes.every((sn: any) => {
+          const own = nodeCustomDestination(sn.config);
+          return own !== "" && !isDefaultGroupVariable(own);
+        });
+        for (const sn of allSeqNodes || []) {
+          const destTpl = nodeCustomDestination(sn.config);
+          const parsed = destTpl ? parseMessageDestination(resolveTplFromPayload(destTpl)) : null;
+          if (parsed?.ok && parsed.isGroup) {
+            nodeSpecifiedGroup = parsed.jid;
+            break;
           }
         }
       } catch (errNodes) {
@@ -573,10 +656,11 @@ Deno.serve(async (req) => {
         || findDeepValue(payload, "group_id")
         || findDeepValue(payload, "chat_id");
 
-      const rawGroupTarget = nodeSpecifiedGroup || payloadSpecifiedGroup;
+      const rawGroupTarget = nodeSpecifiedGroup || (everyMessageHasDestination ? null : payloadSpecifiedGroup);
 
       if (rawGroupTarget) {
-        let cleanGroupJid = String(rawGroupTarget).trim();
+        const parsedTarget = parseMessageDestination(rawGroupTarget);
+        let cleanGroupJid = parsedTarget.ok && parsedTarget.isGroup ? parsedTarget.jid : String(rawGroupTarget).trim();
         if (!cleanGroupJid.includes("@")) {
           const digits = cleanGroupJid.replace(/\D/g, "");
           cleanGroupJid = `${digits}@g.us`;
@@ -618,6 +702,8 @@ Deno.serve(async (req) => {
           instance_id: groupInstanceId || primaryInstanceId || null,
         }];
         console.log(`[TriggerSequence] 🎯 Grupo informado na requisição (${cleanGroupJid}). Enviando SOMENTE para ele.`);
+      } else if (everyMessageHasDestination) {
+        console.log("[TriggerSequence] Os blocos têm destino próprio: uma execução, sem os grupos padrão.");
       } else if (selectedGroupJids && selectedGroupJids.length > 0) {
         // Target ALL groups configured in selectedGroupJids
         // Deduplicate by numeric identifier so both 123-group and 123@g.us aren't duplicated
@@ -705,15 +791,10 @@ Deno.serve(async (req) => {
 
     console.log(`[TriggerSequence] Resolved ${destinations.length} destination(s) for this trigger`);
 
-    if (destinations.length === 0) {
-      return new Response(
-        JSON.stringify({
-          error: "Nenhum grupo de destino",
-          message: "O fluxo está em modo grupo, mas a requisição não informou um grupo (group_jid / group_id / chat_id / link_do_grupo) e o fluxo não tem grupos configurados.",
-          sequenceId: typedSequence.id,
-        }),
-        { status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" } }
-      );
+    // Sem grupo padrão o fluxo roda do mesmo jeito: quem não tiver para onde enviar falha dentro dele, com o motivo.
+    const noDefaultDestination = destinations.length === 0;
+    if (noDefaultDestination) {
+      destinations.push({ respondentJid: "", respondentName: respondentName || "", groupJid: "", instanceId: primaryInstanceId || null });
     }
 
     const executeUrl = `${supabaseUrl}/functions/v1/execute-message`;
@@ -730,6 +811,8 @@ Deno.serve(async (req) => {
         instanceId: dest.instanceId || primaryInstanceId || null,
         instanceIds: instanceIds && instanceIds.length > 0 ? instanceIds : (primaryInstanceId ? [primaryInstanceId] : []),
         sendPrivate: !shouldSendToGroup,
+        ...(noDefaultDestination ? { noDefaultDestination: true } : {}),
+        ...(isInternalCall ? {} : { externalRequest: true }),
         customFields,
         webhookPayload,
         leadId: resolvedLeadId,
@@ -770,7 +853,9 @@ Deno.serve(async (req) => {
 
       if (!executeResponse.ok) {
         console.error("[TriggerSequence] Failed to execute sequence for", dest.groupJid || "private", "Status:", executeResponse.status, "Body:", responseText);
-        results.push({ groupJid: dest.groupJid, success: false, error: executeResult?.error || responseText });
+        const failure = String(executeResult?.error || executeResult?.message || responseText || `HTTP ${executeResponse.status}`);
+        if (!executeResult?.executionId) await recordFailure(failure, { groupJid: dest.groupJid, customFields });
+        results.push({ groupJid: dest.groupJid, success: false, error: failure });
         continue;
       }
 
@@ -835,6 +920,41 @@ Deno.serve(async (req) => {
       }),
       { headers: { ...corsHeaders, "Content-Type": "application/json" } }
     );
+    };
+
+    if (isInternalCall) return await runSequence();
+
+    const running = runSequence().catch(async (runError) => {
+      const message = runError instanceof Error ? runError.message : "Erro desconhecido";
+      console.error("[TriggerSequence] Falha ao executar o fluxo:", runError);
+      await recordFailure(`O fluxo não pôde ser executado: ${message}`).catch(() => undefined);
+      return json({ error: message }, 500);
+    });
+
+    const received = { received: true, sequenceId: typedSequence.id, sequenceName: typedSequence.name };
+    const { data: respondingNodes } = await supabase
+      .from("sequence_nodes")
+      .select("id")
+      .eq("sequence_id", typedSequence.id)
+      .in("node_type", RESPONDING_NODES)
+      .limit(1);
+
+    // deno-lint-ignore no-explicit-any
+    const runtime = (globalThis as any).EdgeRuntime;
+    if (!respondingNodes?.length && runtime?.waitUntil) {
+      runtime.waitUntil(running);
+      return json({ success: true, ...received, message: "Recebido. O fluxo está rodando; acompanhe na aba Execuções." });
+    }
+
+    const response = await running;
+    if (response.ok) return response;
+    const failure = await response.json().catch(() => ({}));
+    return json({
+      success: false,
+      ...received,
+      message: "Recebido, mas o fluxo falhou. Veja o motivo na aba Execuções.",
+      error: failure.details || failure.message || failure.error || null,
+    });
 
   } catch (error) {
     console.error("[TriggerSequence] Unexpected error:", error);

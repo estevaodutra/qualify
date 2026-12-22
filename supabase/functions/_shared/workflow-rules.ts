@@ -364,6 +364,59 @@ export function blankUnresolvedVariables(text: string): string {
   });
 }
 
+// ============= Destino da Mensagem =============
+
+export type ParsedDestination =
+  | { ok: true; jid: string; isGroup: boolean }
+  | { ok: false; reason: string };
+
+const NULLISH_TEXT = /^(null|undefined|none|nan|\[object object\])$/i;
+
+/**
+ * Lê o destino de um bloco já com as variáveis trocadas. Aceita o ID do grupo com ou sem "@g.us" (e o
+ * formato "-group") e o telefone com DDI e DDD. O que não dá para usar volta com o motivo.
+ */
+export function parseMessageDestination(value: unknown): ParsedDestination {
+  const text = String(value ?? "").trim();
+  if (!text || NULLISH_TEXT.test(text)) return { ok: false, reason: "o destino chegou vazio" };
+  if (/chat\.whatsapp\.com|^https?:/i.test(text)) {
+    return { ok: false, reason: `"${text}" é um link; use o ID do grupo (ex.: 120363012345678901)` };
+  }
+  const invalid: ParsedDestination = {
+    ok: false,
+    reason: `"${text}" não é um ID de grupo nem um telefone; use só os números (ex.: 120363012345678901 ou 5511999998888)`,
+  };
+
+  const [user, server, extra] = text.replace(/-group$/i, "@g.us").split("@");
+  if (extra !== undefined || !/^\+?[\d\s().-]+$/.test(user)) return invalid;
+  const host = server?.trim().toLowerCase();
+  const number = digits(user);
+
+  // Grupos antigos têm hífen no próprio ID (telefone-data de criação) e precisam dele.
+  const oldGroup = user.trim().match(/^(\d{10,15})-(\d{9,11})$/);
+  if (oldGroup && (!host || host === "g.us")) return { ok: true, jid: `${oldGroup[1]}-${oldGroup[2]}@g.us`, isGroup: true };
+
+  if (host === "g.us") return number.length >= 15 ? { ok: true, jid: `${number}@g.us`, isGroup: true } : invalid;
+  if (host && host !== "s.whatsapp.net" && host !== "c.us") return invalid;
+  if (!host && (number.startsWith("1203") || number.length > 15)) {
+    return number.length >= 15 ? { ok: true, jid: `${number}@g.us`, isGroup: true } : { ok: false, reason: `o ID de grupo "${text}" está incompleto` };
+  }
+  if (number.length < 10) return { ok: false, reason: `o telefone "${text}" está incompleto (use DDI e DDD)` };
+  if (number.length > 15) return invalid;
+  return { ok: true, jid: `${number}@s.whatsapp.net`, isGroup: false };
+}
+
+/** Destino preenchido num bloco (o campo já teve dois nomes). */
+export function nodeCustomDestination(config: Dict | null | undefined): string {
+  const raw = config?.customDestination || config?.targetDestination;
+  return typeof raw === "string" ? raw.trim() : "";
+}
+
+/** {{group_id}} e parecidos sozinhos querem dizer "o grupo deste fluxo": sem valor, valem os grupos padrão. */
+export function isDefaultGroupVariable(raw: string): boolean {
+  return /^\{\{?\s*(group_id|group_jid|groupjid|chat_id)\s*\}?\}$/i.test(raw);
+}
+
 // ============= Itens do bloco Mensagem =============
 
 const MEDIA_TYPES = ["image", "video", "audio", "document", "sticker", "dynamic_url", "ptv"];
