@@ -57,6 +57,7 @@ import {
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Checkbox } from "@/components/ui/checkbox";
 import { getNodeBlockDefinition, getDefaultConfigForSubType, isActionSubType } from "./nodeDefinitions";
+import { DestinationHelp } from "./DestinationHelp";
 import { VariablePicker as BaseVariablePicker } from "./VariablePicker";
 import { normalizeDelayConfig, toDelayMs, formatDelayLabel, fromDelayMs, DelayUnit } from "@/lib/workflows/delay";
 import { MediaUploader } from "@/components/group-campaigns/sequences/MediaUploader";
@@ -4587,8 +4588,8 @@ export function UnifiedNodeConfigPanel({
                             </TooltipTrigger>
                             <TooltipContent>
                               <p className="w-64 text-xs">
-                                Deixe em branco para usar o destino padrão do fluxo (grupos vinculados à pasta/campanha). 
-                                Se preencher com um ID de grupo ou variável (ex: {"{{group_id}}"} ou {"{{chat_id}}"}), a mensagem deste bloco será enviada exclusivamente para esse grupo.
+                                Em branco, este bloco envia para os grupos marcados em Configurações.
+                                Preenchido, envia só para esse destino, mesmo que o grupo não esteja marcado lá.
                               </p>
                             </TooltipContent>
                           </Tooltip>
@@ -4605,12 +4606,10 @@ export function UnifiedNodeConfigPanel({
                     <Input
                       value={(currentConfig.customDestination as string) || ""}
                       onChange={(e) => updateConfig("customDestination", e.target.value)}
-                      placeholder="Padrão do fluxo ou {{group_id}}"
+                      placeholder="120363012345678901 ou {{variável}}"
                       className="h-9 bg-white rounded-xl border-border/40 text-xs font-mono"
                     />
-                    <p className="text-[11px] text-muted-foreground leading-snug">
-                      Se não configurado com variável ou ID, o envio utilizará os grupos padrão do fluxo.
-                    </p>
+                    <DestinationHelp value={(currentConfig.customDestination as string) || ""} />
                   </div>
 
                   <div className="space-y-3 mb-6 bg-slate-50/50 border border-slate-200 rounded-xl p-3">

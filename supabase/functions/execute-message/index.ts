@@ -5,8 +5,9 @@ import { runBulkDispatch, type BulkDispatchResult } from "../_shared/bulk-dispat
 import { dispatchWebPushNotification } from "../_shared/push-dispatcher.ts";
 import {
   blankUnresolvedVariables, buildWorkflowVariables, canonicalVariable, conditionConnection, conditionRuleOutput,
-  contentProblem, isEngineAction, KNOWN_VARIABLES, lookupVariable, nextConnection,
-  normalizeContentForSend, outputConnection, replaceDeep, replaceTokens, usesVariables,
+  contentProblem, hasVariable, isDefaultGroupVariable, isEngineAction, KNOWN_VARIABLES, lookupVariable, nextConnection,
+  nodeCustomDestination, normalizeContentForSend, outputConnection, parseMessageDestination, replaceDeep, replaceTokens,
+  usesVariables,
 } from "../_shared/workflow-rules.ts";
 import { findWorkflowLead, loadVariableSources, runCrmAction, runFieldMapping } from "../_shared/workflow-crm.ts";
 
@@ -330,6 +331,12 @@ interface CampaignData {
   instances: InstanceData;
   company_id?: string;
 }
+
+/**
+ * Fluxo de grupo sem grupo padrão: a execução roda mesmo assim (blocos com destino próprio enviam) e o
+ * bloco que não tem para onde enviar falha com o motivo. Nunca é enviado para este endereço.
+ */
+const NO_DESTINATION_JID = "sem-destino@g.us";
 
 interface DestinationData {
   group_jid: string;
@@ -1965,7 +1972,7 @@ Deno.serve(async (req) => {
       /** `dest` preenche nome e id do grupo quando o fluxo envia para vários. */
       const replaceVariables = (text: string, dest?: { group_jid?: string; group_name?: string; isPrivate?: boolean }): string => {
         if (!text) return text;
-        const destVariables: Record<string, string> = dest && !dest.isPrivate && dest.group_jid
+        const destVariables: Record<string, string> = dest && !dest.isPrivate && dest.group_jid && dest.group_jid !== NO_DESTINATION_JID
           ? { group_id: dest.group_jid, ...(dest.group_name ? { group_name: dest.group_name } : {}) }
           : {};
 
@@ -2010,7 +2017,7 @@ Deno.serve(async (req) => {
       };
 
       const refreshVariables = async () => {
-        const groupJid = destinations.length === 1 && !destinations[0].isPrivate ? destinations[0].group_jid : null;
+        const groupJid = destinations.length === 1 && !destinations[0].isPrivate && destinations[0].group_jid !== NO_DESTINATION_JID ? destinations[0].group_jid : null;
         try {
           const sources = await loadVariableSources(supabase, {
             companyId: workflowCompanyId,
@@ -2039,6 +2046,47 @@ Deno.serve(async (req) => {
         return { type: normalized.type, config, problem: contentProblem(normalized.type, config) };
       };
 
+      /**
+       * Para onde um bloco envia: o destino preenchido nele, qualquer que seja, ou os destinos do fluxo.
+       * Destino preenchido que não dá para usar é erro: cair nos grupos padrão mandaria para quem não devia.
+       */
+      const resolveNodeDestinations = async (
+        config: any,
+        defaults: DestinationData[],
+      ): Promise<{ destinations: DestinationData[]; custom: boolean; error: string | null }> => {
+        const raw = nodeCustomDestination(config);
+        const resolved = raw ? replaceVariables(raw).trim() : "";
+        const unresolved = !resolved || hasVariable(resolved);
+        if (!raw || (unresolved && isDefaultGroupVariable(raw))) {
+          const usable = defaults.filter((d) => d.group_jid !== NO_DESTINATION_JID);
+          return {
+            destinations: usable,
+            custom: false,
+            error: usable.length > 0 || defaults.length === 0
+              ? null
+              : "Este bloco não tem para onde enviar: preencha o Destino da Mensagem ou marque os grupos nas Configurações do fluxo.",
+          };
+        }
+        if (unresolved) {
+          return { destinations: [], custom: true, error: `Destino da Mensagem: ${raw} não veio preenchido nos dados recebidos.` };
+        }
+        const parsed = parseMessageDestination(resolved);
+        if (parsed.ok === false) {
+          return { destinations: [], custom: true, error: `Destino da Mensagem${resolved === raw ? "" : ` (${raw})`}: ${parsed.reason}.` };
+        }
+        const sameId = (jid?: string) => (jid || "").replace("-group", "").split("@")[0].replace(/\D/g, "") === parsed.jid.split("@")[0].replace(/\D/g, "");
+        const known = defaults.find((d) => sameId(d.group_jid));
+        if (known) return { destinations: [known], custom: true, error: null };
+
+        let name = parsed.jid.split("@")[0];
+        if (parsed.isGroup) {
+          const { data: linked } = await supabase
+            .from("campaign_groups").select("group_name").eq("group_jid", parsed.jid).not("group_name", "is", null).limit(1);
+          if (linked?.[0]?.group_name) name = linked[0].group_name;
+        }
+        return { destinations: [{ group_jid: parsed.jid, group_name: name, isPrivate: !parsed.isGroup }], custom: true, error: null };
+      };
+
       // Determine destinations based on whether workflow is in group mode or individual mode
       let destinations: DestinationData[] = [];
 
@@ -2063,7 +2111,10 @@ Deno.serve(async (req) => {
           ? (String(explicitGroupJid).includes('@g.us') ? String(explicitGroupJid).trim() : `${String(explicitGroupJid).replace("-group", "").replace(/\D/g, '')}@g.us`)
           : null;
 
-        if (normalizedGroupJid) {
+        const noDefaultDestination = [{ group_jid: NO_DESTINATION_JID, group_name: "Sem grupo padrão", isPrivate: false }];
+        if (!normalizedGroupJid && triggerContext?.noDefaultDestination) {
+          destinations = noDefaultDestination;
+        } else if (normalizedGroupJid) {
           destinations = [{
             group_jid: normalizedGroupJid,
             group_name: (triggerContext?.respondentName as string) || "Grupo",
@@ -2112,11 +2163,8 @@ Deno.serve(async (req) => {
             isPrivate: false,
           }));
         } else {
-          console.error(`[ExecuteMessage] ❌ Erro: Workflow configurado para Grupos do WhatsApp, mas nenhum grupo encontrado.`);
-          return new Response(
-            JSON.stringify({ error: "Este fluxo está configurado para Grupos do WhatsApp, mas nenhum grupo de destino foi vinculado nas configurações do workflow." }),
-            { status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" } }
-          );
+          console.warn("[ExecuteMessage] Fluxo de grupo sem grupo padrão: só enviam os blocos com destino próprio.");
+          destinations = noDefaultDestination;
         }
       } else {
         // =========================================================================
@@ -2355,7 +2403,11 @@ Deno.serve(async (req) => {
 
       // Trava de início (30 s) por fluxo + lead: dois eventos chegando juntos passavam ambos pela
       // checagem abaixo (consulta e depois insere) e o lead recebia o fluxo em dobro.
-      if (effectiveSequenceId && (effectiveLeadId || cleanTriggerPhone) && !isResumedExecution && !triggerContext?.resumedFromPoll && !isManualNodeExecution && !triggerContext?.isTest) {
+      // Webhook externo em fluxo de grupo: o telefone é só um dado do pedido. Dois pedidos do mesmo cliente
+      // são dois avisos, não um início duplicado.
+      const phoneIsJustData = isWorkflowGroupMode && triggerContext?.externalRequest === true && !isResumedExecution && !triggerContext?.resumedFromPoll;
+
+      if (effectiveSequenceId && (effectiveLeadId || cleanTriggerPhone) && !phoneIsJustData && !isResumedExecution && !triggerContext?.resumedFromPoll && !isManualNodeExecution && !triggerContext?.isTest) {
         const lockKey = `${effectiveSequenceId}:${effectiveLeadId || cleanTriggerPhone}`;
         try {
           await supabase.from("workflow_start_locks")
@@ -2375,7 +2427,7 @@ Deno.serve(async (req) => {
         }
       }
 
-      if (effectiveSequenceId && (effectiveLeadId || cleanTriggerPhone)) {
+      if (effectiveSequenceId && (effectiveLeadId || cleanTriggerPhone) && !phoneIsJustData) {
         try {
           let existingExecQuery = supabase
             .from("workflow_executions")
@@ -4600,46 +4652,13 @@ Deno.serve(async (req) => {
 
           console.log(`[ExecuteMessage] Processing content node ${node.id} with ${subMessages.length} sub-messages`);
 
-          // Destino customizado por variável ou ID (se configurado no nó, senão mantém activeDestinations padrão)
-          let effectiveContentDestinations = [...activeDestinations];
-          const rawCustomDest = (node.config?.customDestination || node.config?.targetDestination || "") as string;
-          if (rawCustomDest && typeof rawCustomDest === "string" && rawCustomDest.trim()) {
-            const resolved = replaceVariables(rawCustomDest.trim());
-            if (resolved && resolved.trim() && !resolved.startsWith("{{") && !resolved.startsWith("{")) {
-              const clean = resolved.trim();
-              let targetJid = clean;
-              if (!targetJid.includes("@")) {
-                const digits = targetJid.replace(/\D/g, "");
-                if (targetJid.includes("-") || digits.startsWith("1203") || digits.length >= 16 || isWorkflowGroupMode) {
-                  targetJid = `${digits}@g.us`;
-                } else {
-                  targetJid = `${digits}@s.whatsapp.net`;
-                }
-              }
-
-              const matchedFromActive = activeDestinations.find(d => 
-                d.group_jid === targetJid || 
-                d.group_jid?.split("@")[0] === targetJid.split("@")[0]
-              );
-
-              if (matchedFromActive) {
-                effectiveContentDestinations = [matchedFromActive];
-                console.log(`[ExecuteMessage] 🎯 Destino validado no fluxo: ${matchedFromActive.group_jid} (${matchedFromActive.group_name})`);
-              } else {
-                // REGRA: Se o ID informado não está nas configurações deste fluxo, não enviar para outros grupos
-                console.warn(`[ExecuteMessage] ⚠️ Grupo ${targetJid} não pertence aos destinos configurados neste fluxo. Cancelando envio para evitar disparo indevido.`);
-                effectiveContentDestinations = [];
-              }
-              console.log(`[ExecuteMessage] 🎯 Bloco ${node.id} utilizando destino customizado: ${targetJid} (Substituindo ${activeDestinations.length} destino(s) padrão)`);
-            } else {
-              console.log(`[ExecuteMessage] ℹ️ Destino customizado não resolvido (${rawCustomDest}). Utilizando configurações padrão do fluxo.`);
-            }
-          }
-          
-          let subFailed = false;
-          let subFailedError: string | null = null;
           const destinationsBeforeBlock = [...activeDestinations];
-          const missingCustomDest = rawCustomDest && effectiveContentDestinations.length === 0;
+          const {
+            destinations: effectiveContentDestinations, custom: hasCustomDestination, error: destinationError,
+          } = await resolveNodeDestinations(node.config, activeDestinations);
+
+          let subFailed = Boolean(destinationError);
+          let subFailedError: string | null = destinationError;
           let hasSentPollInSubMessages = false;
           // Requisições enviadas ao destino (n8n/WAHA) por este bloco, exibidas na aba "Saída" das execuções.
           const sentRequests: Array<Record<string, unknown>> = [];
@@ -4657,7 +4676,7 @@ Deno.serve(async (req) => {
             console.log(`[ExecuteMessage] Retomando bloco ${node.id} a partir do item ${subStartIndex}`);
           }
 
-          for (let subIdx = subStartIndex; subIdx < subMessages.length; subIdx++) {
+          for (let subIdx = subStartIndex; !subFailed && subIdx < subMessages.length; subIdx++) {
             const subMsg = subMessages[subIdx];
             const subNodeType = subMsg.type || "message";
             
@@ -4684,16 +4703,14 @@ Deno.serve(async (req) => {
             delete subConfig.type;
 
             const { config: formattedConfig, problem: subProblem } = prepareContent(subNodeType, subConfig);
-            if (subProblem && subNodeType === "message" && !missingCustomDest) {
+            if (subProblem && subNodeType === "message") {
               // Texto vazio (ex.: a única variável ficou sem valor): pula o item e segue o fluxo.
               sentRequests.push({ type: subNodeType, status: "skipped", reason: subProblem });
               continue;
             }
-            if (missingCustomDest || subProblem) {
+            if (subProblem) {
               subFailed = true;
-              subFailedError = missingCustomDest
-                ? "O destino personalizado do bloco não está entre os grupos deste fluxo."
-                : `Item "${subNodeType}" não enviado: ${subProblem}.`;
+              subFailedError = `Item "${subNodeType}" não enviado: ${subProblem}.`;
               break;
             }
 
@@ -4788,7 +4805,6 @@ Deno.serve(async (req) => {
                 const msgText = (formattedConfig.text || formattedConfig.content || formattedConfig.message || formattedConfig.question || formattedConfig.caption || subMsg.content || subMsg.text || subMsg.message || subMsg.question || "") as string;
                 const mediaUrl = (formattedConfig.url || formattedConfig.mediaUrl || formattedConfig.image || formattedConfig.fileUrl || formattedConfig.audio || formattedConfig.video || formattedConfig.document || subMsg.url || subMsg.mediaUrl || subMsg.image || "") as string;
                 const isGroupDest = !isSubNodePrivate && Boolean(
-                  isWorkflowGroupMode ||
                   dest.group_jid?.includes("@g.us") ||
                   dest.group_jid?.includes("-group") ||
                   !dest.isPrivate
@@ -4815,7 +4831,7 @@ Deno.serve(async (req) => {
                     instanceId: activeInstanceId,
                     phone: destPhone,
                     name: destName,
-                    leadId: isGroupDest ? null : (triggerContext?.leadId || null),
+                    leadId: isGroupDest || hasCustomDestination ? null : (triggerContext?.leadId || null),
                     isGroup: isGroupDest,
                     groupJid: isGroupDest ? dest.group_jid : undefined,
                     body: msgText,
@@ -4885,7 +4901,7 @@ Deno.serve(async (req) => {
                         instanceId: activeInstanceId,
                         phone: destPhone,
                         name: destName,
-                        leadId: isGroupDest ? null : (triggerContext?.leadId || null),
+                        leadId: isGroupDest || hasCustomDestination ? null : (triggerContext?.leadId || null),
                         isGroup: isGroupDest,
                         groupJid: isGroupDest ? dest.group_jid : undefined,
                         body: msgText,
@@ -4916,7 +4932,7 @@ Deno.serve(async (req) => {
                         instanceId: activeInstanceId,
                         phone: destPhone,
                         name: destName,
-                        leadId: isGroupDest ? null : (triggerContext?.leadId || null),
+                        leadId: isGroupDest || hasCustomDestination ? null : (triggerContext?.leadId || null),
                         isGroup: isGroupDest,
                         groupJid: isGroupDest ? dest.group_jid : undefined,
                         body: msgText,
@@ -4992,7 +5008,7 @@ Deno.serve(async (req) => {
                       instanceId: activeInstanceId,
                       phone: destPhone,
                       name: destName,
-                      leadId: isGroupDest ? null : (triggerContext?.leadId || null),
+                      leadId: isGroupDest || hasCustomDestination ? null : (triggerContext?.leadId || null),
                       isGroup: isGroupDest,
                       groupJid: isGroupDest ? dest.group_jid : undefined,
                       body: msgText,
@@ -5082,7 +5098,8 @@ Deno.serve(async (req) => {
                   delayDurationMs: pendingDelaySub.delayMs,
                 },
                 nodes_data: sortedNodes,
-                destinations: activeDestinations,
+                // O destino próprio do bloco é resolvido de novo na retomada; os próximos usam os do fluxo.
+                destinations: hasCustomDestination ? destinationsBeforeBlock : activeDestinations,
                 status: "paused",
                 resume_at: resumeAt.toISOString(),
                 nodes_processed: nodesProcessed + 1,
@@ -5241,6 +5258,8 @@ Deno.serve(async (req) => {
             );
           }
           
+          // O destino próprio vale só neste bloco: o próximo volta aos destinos do fluxo.
+          if (hasCustomDestination) activeDestinations = destinationsBeforeBlock;
           const nextConn = nextOf(node.id);
           currentNodeId = nextConn ? nextConn.target_node_id : null;
           nodesProcessed++;
@@ -5880,38 +5899,20 @@ Deno.serve(async (req) => {
           }
         }
 
-        // Destino customizado por variável ou ID para nó avulso
-        let effectiveNodeDestinations = [...activeDestinations];
-        const rawNodeCustomDest = (node.config?.customDestination || node.config?.targetDestination || "") as string;
-        if (rawNodeCustomDest && typeof rawNodeCustomDest === "string" && rawNodeCustomDest.trim()) {
-          const resolved = replaceVariables(rawNodeCustomDest.trim());
-          if (resolved && resolved.trim() && !resolved.startsWith("{{") && !resolved.startsWith("{")) {
-            const clean = resolved.trim();
-            let targetJid = clean;
-            if (!targetJid.includes("@")) {
-              const digits = targetJid.replace(/\D/g, "");
-              if (targetJid.includes("-") || digits.startsWith("1203") || digits.length >= 16 || isWorkflowGroupMode) {
-                targetJid = `${digits}@g.us`;
-              } else {
-                targetJid = `${digits}@s.whatsapp.net`;
-              }
-            }
-            const matchedFromActive = activeDestinations.find(d => 
-              d.group_jid === targetJid || 
-              d.group_jid?.split("@")[0] === targetJid.split("@")[0]
-            );
-            if (matchedFromActive) {
-              effectiveNodeDestinations = [matchedFromActive];
-            } else {
-              const isPrivate = targetJid.endsWith("@s.whatsapp.net");
-              effectiveNodeDestinations = [{
-                group_jid: targetJid,
-                group_name: isPrivate ? "Contato Personalizado" : "Grupo Personalizado",
-                isPrivate: isPrivate,
-              }];
-            }
-            console.log(`[ExecuteMessage] 🎯 Nó avulso ${node.id} utilizando destino customizado: ${targetJid}`);
-          }
+        const destinationsBeforeNode = [...activeDestinations];
+        const {
+          destinations: effectiveNodeDestinations, custom: hasCustomNodeDestination, error: nodeDestinationError,
+        } = await resolveNodeDestinations(node.config, activeDestinations);
+        if (nodeDestinationError) {
+          await logNodeExecution(supabase, {
+            executionId: workflowExecutionId, userId, nodeId: node.id, nodeType: node.node_type,
+            status: "error", startedAt: nodeStartedAt, input: node.config,
+            output: { status: "failed" }, error: nodeDestinationError,
+          });
+          failNode(nodeDestinationError);
+          currentNodeId = errorOf(node.id)?.target_node_id ?? null;
+          nodesProcessed++;
+          continue;
         }
 
         // Send this node to all destinations in parallel
@@ -5992,7 +5993,6 @@ Deno.serve(async (req) => {
             const msgText = (formattedConfig.text || formattedConfig.content || formattedConfig.message || formattedConfig.question || formattedConfig.caption || "") as string;
             const mediaUrl = (formattedConfig.url || formattedConfig.mediaUrl || formattedConfig.image || formattedConfig.fileUrl || formattedConfig.audio || formattedConfig.video || formattedConfig.document || "") as string;
             const isGroupDest = !isNodePrivate && Boolean(
-              isWorkflowGroupMode ||
               dest.group_jid?.includes("@g.us") ||
               dest.group_jid?.includes("-group") ||
               !dest.isPrivate
@@ -6019,7 +6019,7 @@ Deno.serve(async (req) => {
                 instanceId: activeInstanceId,
                 phone: destPhone,
                 name: destName,
-                leadId: isGroupDest ? null : (triggerContext?.leadId || null),
+                leadId: isGroupDest || hasCustomNodeDestination ? null : (triggerContext?.leadId || null),
                 isGroup: isGroupDest,
                 groupJid: isGroupDest ? dest.group_jid : undefined,
                 body: msgText,
@@ -6081,7 +6081,7 @@ Deno.serve(async (req) => {
                     instanceId: activeInstanceId,
                     phone: destPhone,
                     name: destName,
-                    leadId: isGroupDest ? null : (triggerContext?.leadId || null),
+                    leadId: isGroupDest || hasCustomNodeDestination ? null : (triggerContext?.leadId || null),
                     isGroup: isGroupDest,
                     groupJid: isGroupDest ? dest.group_jid : undefined,
                     body: msgText,
@@ -6209,7 +6209,7 @@ Deno.serve(async (req) => {
                     instanceId: activeInstanceId,
                     phone: destPhone,
                     name: destName,
-                    leadId: isGroupDest ? null : (triggerContext?.leadId || null),
+                    leadId: isGroupDest || hasCustomNodeDestination ? null : (triggerContext?.leadId || null),
                     isGroup: isGroupDest,
                     groupJid: isGroupDest ? dest.group_jid : undefined,
                     body: msgText,
@@ -6253,7 +6253,7 @@ Deno.serve(async (req) => {
                   instanceId: activeInstanceId,
                   phone: destPhone,
                   name: destName,
-                  leadId: isGroupDest ? null : (triggerContext?.leadId || null),
+                  leadId: isGroupDest || hasCustomNodeDestination ? null : (triggerContext?.leadId || null),
                   isGroup: isGroupDest,
                   groupJid: isGroupDest ? dest.group_jid : undefined,
                   body: msgText,
@@ -6397,6 +6397,7 @@ Deno.serve(async (req) => {
           console.log(`[ExecuteMessage] No active destinations left, stopping sequence`);
           break;
         }
+        if (hasCustomNodeDestination) activeDestinations = destinationsBeforeNode;
 
         // Advance to the next connected node — this branch handles every
         // "sendable" node type that fell through the specific-type checks
@@ -6516,16 +6517,20 @@ Deno.serve(async (req) => {
     const totalTimeMs = Date.now() - startTime;
     console.error("[ExecuteMessage] Fatal error:", error);
     
+    // Só quando a falha ficou mesmo registrada: quem chamou sabe se ainda precisa registrar.
+    let recordedExecutionId: string | null = null;
     if (globalWorkflowExecutionId && supabaseGlobal) {
       try {
-        await supabaseGlobal.from("workflow_executions")
+        const { data: markedRows } = await supabaseGlobal.from("workflow_executions")
           .update({
             status: "error",
             finished_at: new Date().toISOString(),
             duration_ms: totalTimeMs,
             error_message: error instanceof Error ? error.message : "Unknown fatal error",
           })
-          .eq("id", globalWorkflowExecutionId);
+          .eq("id", globalWorkflowExecutionId)
+          .select("id");
+        recordedExecutionId = markedRows?.[0]?.id ?? null;
       } catch (updateErr) {
         console.error("[ExecuteMessage] Failed to mark workflow_execution as error:", updateErr);
       }
@@ -6535,6 +6540,7 @@ Deno.serve(async (req) => {
       JSON.stringify({ 
         error: error instanceof Error ? error.message : "Unknown error",
         stack: error instanceof Error ? error.stack : undefined,
+        executionId: recordedExecutionId,
         totalTimeMs,
       }),
       { 
