@@ -46,6 +46,11 @@ export function directSessionName(instance: { id: string; external_instance_id?:
   return `qualify_${String(instance.id).replace(/-/g, "")}`;
 }
 
+/** Nome único para cada conexão: uma sessão que caiu nunca é reaproveitada (ver _shared/waha-cleanup.ts). */
+export function newSessionName(instanceId: string): string {
+  return `qualify_${String(instanceId).replace(/-/g, "")}_${Date.now().toString(36)}`;
+}
+
 function baseUrl(): string {
   return String(Deno.env.get("WAHA_BASE_URL") || "").replace(/\/+$/, "");
 }
@@ -53,7 +58,7 @@ function baseUrl(): string {
 /** Dados da chamada, para registrar cada requisição ao WAHA em Logs > WhatsApp. */
 interface Ctx {
   action: string;
-  instanceId: string;
+  instanceId: string | null;
   userId: string | null;
   /** Quem recebe os eventos da sessão: "direct" (waha-webhook da Qualify) ou "n8n". */
   inbound: "direct" | "n8n";
@@ -191,7 +196,7 @@ async function n8nWebhooks(ctx: Ctx): Promise<WebhookConfig[]> {
   }
 
   if (byUrl.size === 0) {
-    console.warn("[waha-direct] Nenhum webhook encontrado: a sessão nova não vai mandar eventos (configure WAHA_SESSION_WEBHOOKS).");
+    console.warn("[waha-direct] Nenhum webhook encontrado: nenhuma sessão do WAHA aponta para o n8n (WAHA_SESSION_WEBHOOKS define a lista).");
   }
   return [...byUrl.values()];
 }
@@ -247,7 +252,10 @@ async function ensureSessionStarted(ctx: Ctx, session: string): Promise<{ state:
   if (status === 404) {
     // Mesmo corpo que o fluxo do n8n usa: NOWEB com store ligado (conversas, contatos e grupos
     // ficam disponíveis) e os webhooks de eventos. Cria parada e inicia em seguida, como o n8n.
-    const webhooks = await desiredWebhooks(ctx);
+    let webhooks = await desiredWebhooks(ctx);
+    // A lista do n8n é copiada das sessões existentes. Com a limpeza pode não sobrar nenhuma de onde
+    // copiar, e a sessão nasceria sem mandar evento algum: nesse caso, manda direto para a Qualify.
+    if (webhooks.length === 0) webhooks = [qualifyWebhook()];
     const created = await wahaFetch(ctx, "/api/sessions", {
       method: "POST",
       body: {
@@ -368,15 +376,67 @@ async function handleRestart(ctx: Ctx, session: string): Promise<Response> {
   return json(await readJson(response) ?? { success: response.ok }, response.status);
 }
 
-/** Desconecta de vez: sai do WhatsApp e apaga a sessão no WAHA (a Qualify desvincula em seguida). */
-async function handleDisconnect(ctx: Ctx, session: string): Promise<Response> {
+/** Sai do WhatsApp e apaga a sessão no WAHA. Sessão que já não existe conta como apagada. */
+async function removeSession(ctx: Ctx, session: string): Promise<{ ok: boolean; status: number }> {
   const logout = await wahaFetch(ctx, `${sessionPath(session)}/logout`, { method: "POST" });
   if (!logout.ok && logout.status !== 404) {
     console.warn(`[waha-direct] Logout da sessão ${session} devolveu HTTP ${logout.status}`);
   }
   const removed = await wahaFetch(ctx, sessionPath(session), { method: "DELETE" });
-  const ok = removed.ok || removed.status === 404;
-  return json({ success: ok, session_id: session }, ok ? 200 : removed.status);
+  return { ok: removed.ok || removed.status === 404, status: removed.status };
+}
+
+/** Desconecta de vez (a Qualify desvincula em seguida). */
+async function handleDisconnect(ctx: Ctx, session: string): Promise<Response> {
+  const { ok, status } = await removeSession(ctx, session);
+  return json({ success: ok, session_id: session }, ok ? 200 : status);
+}
+
+// Operações de limpeza: valem para qualquer sessão do WAHA, inclusive as criadas pelo n8n ou sem instância.
+
+interface SessionCallMeta {
+  action: string;
+  instanceId?: string | null;
+  userId?: string | null;
+}
+
+const metaCtx = (meta: SessionCallMeta): Ctx => ({
+  action: meta.action,
+  instanceId: meta.instanceId ?? null,
+  userId: meta.userId ?? null,
+  inbound: "n8n",
+});
+
+/** Apaga a sessão no WAHA. Nunca lança erro: false = não deu para confirmar que foi apagada. */
+export async function deleteWahaSession(session: string, meta: SessionCallMeta): Promise<boolean> {
+  try {
+    const { ok, status } = await removeSession(metaCtx(meta), session);
+    if (!ok) console.warn(`[waha-direct] Sessão ${session} não foi apagada (HTTP ${status}).`);
+    return ok;
+  } catch (err: any) {
+    console.warn(`[waha-direct] Sessão ${session} não foi apagada:`, err?.message || err);
+    return false;
+  }
+}
+
+/** Estado atual da sessão; "NOT_FOUND" se não existe e null se o WAHA não respondeu com clareza. */
+export async function getWahaSessionState(session: string, meta: SessionCallMeta): Promise<string | null> {
+  try {
+    const { status, data } = await getSession(metaCtx(meta), session);
+    if (status === 404) return "NOT_FOUND";
+    return status === 200 ? normalizeState(data?.status) || null : null;
+  } catch (err: any) {
+    console.warn(`[waha-direct] Estado da sessão ${session} indisponível:`, err?.message || err);
+    return null;
+  }
+}
+
+/** Todas as sessões do WAHA, inclusive as paradas. */
+export async function listWahaSessions(): Promise<Array<{ name: string; state: string }>> {
+  const response = await wahaFetch(metaCtx({ action: "instance.cleanup" }), "/api/sessions?all=true");
+  const data = await readJson(response);
+  if (!response.ok || !Array.isArray(data)) throw new Error(`WAHA não listou as sessões (HTTP ${response.status})`);
+  return data.filter((s: any) => s?.name).map((s: any) => ({ name: String(s.name), state: normalizeState(s.status) }));
 }
 
 export async function callWahaDirect(

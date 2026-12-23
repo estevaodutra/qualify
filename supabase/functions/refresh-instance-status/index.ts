@@ -1,6 +1,7 @@
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 import { getInstanceStatus, registerProviderWebhooks } from "../_shared/whatsapp-client.ts";
-import { shouldUnlinkSession, statusSource, unlinkInstanceSession } from "../_shared/instance-session.ts";
+import { shouldUnlinkSession, statusSource } from "../_shared/instance-session.ts";
+import { discardInstanceSession } from "../_shared/waha-cleanup.ts";
 import { triggerSystemWebhook } from "../_shared/system-webhook.ts";
 
 const corsHeaders = {
@@ -140,7 +141,7 @@ Deno.serve(async (req) => {
       if (!unlink && Object.keys(updates).length === 0) continue;
 
       const { error: updateError } = unlink
-        ? await unlinkInstanceSession(supabase, instance.id, updates)
+        ? await discardInstanceSession(supabase, instance, updates)
         : await supabase
             .from("instances")
             .update(updates)

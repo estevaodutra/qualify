@@ -2,6 +2,8 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2.49.4";
 import { callWhatsAppProvider } from "../_shared/n8n-router.ts";
 import { triggerSystemWebhook } from "../_shared/system-webhook.ts";
 import { statusSource, unlinkInstanceSession } from "../_shared/instance-session.ts";
+import { deleteWahaSession, isDirectWahaConfigured } from "../_shared/waha-direct.ts";
+import { prepareSessionForConnect } from "../_shared/waha-cleanup.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -51,7 +53,7 @@ Deno.serve(async (req) => {
     const adminClient = createClient(supabaseUrl, supabaseServiceKey);
     const { data: instance, error: instanceError } = await adminClient
       .from("instances")
-      .select("id, name, phone, provider, status, user_id, external_instance_id, external_instance_token, company_id")
+      .select("id, name, phone, provider, status, user_id, external_instance_id, external_instance_token, company_id, transport")
       .eq("id", instanceId)
       .single();
 
@@ -93,9 +95,14 @@ Deno.serve(async (req) => {
       }
     }
 
-    const { external_instance_id: id, external_instance_token: token_val } = instance;
-    const resolvedId = id || "";
-    const resolvedToken = token_val || "";
+    let resolvedId = instance.external_instance_id || "";
+    let resolvedToken = instance.external_instance_token || "";
+    if (method !== "disconnect") {
+      // Nunca reconecta numa sessão que caiu: ela é apagada no WAHA e a conexão começa numa nova.
+      const linkedId = await prepareSessionForConnect(adminClient, instance);
+      if (linkedId !== resolvedId) resolvedToken = "";
+      resolvedId = linkedId;
+    }
 
     let providerResponse;
     
@@ -123,8 +130,20 @@ Deno.serve(async (req) => {
         disconnectWarning = "WAHA disconnect failed, but unlinked in database";
       }
 
-      // 2. Desvincula: o WAHA apaga a sessão ao desconectar, então a próxima conexão cria uma nova
-      // (ver _shared/instance-session.ts).
+      // 2. Garante que a sessão saiu do WAHA (pelo n8n ela às vezes ficava lá, em FAILED). Se não saiu,
+      // mantém o vínculo e avisa: desvincular deixaria uma sessão viva sem ninguém para apagá-la.
+      if (resolvedId && isDirectWahaConfigured()) {
+        const removed = await deleteWahaSession(resolvedId, { action: "instance.disconnect", instanceId, userId: instance.user_id });
+        if (!removed) {
+          return new Response(
+            JSON.stringify({ success: false, error: "O WAHA não apagou a sessão. Tente desconectar de novo em alguns instantes." }),
+            { status: 502, headers: { ...corsHeaders, "Content-Type": "application/json" } }
+          );
+        }
+        disconnectWarning = null;
+      }
+
+      // 3. Desvincula: a próxima conexão cria uma sessão nova (ver _shared/waha-cleanup.ts).
       const { error: dbError } = await unlinkInstanceSession(adminClient, instanceId, { status_source: statusSource("manual-disconnect") });
       if (!dbError) {
         await triggerSystemWebhook(adminClient, "instance.disconnected", {
@@ -191,8 +210,8 @@ Deno.serve(async (req) => {
       const stateStr = String(norm.status || norm.state || "").toUpperCase();
       const alreadyConnected = norm.connected === true || stateStr === "WORKING" || stateStr === "CONNECTED";
       const updates: Record<string, unknown> = {};
-      if (typeof newId === "string" && newId && newId !== instance.external_instance_id) updates.external_instance_id = newId;
-      if (typeof newToken === "string" && newToken && newToken !== instance.external_instance_token) updates.external_instance_token = newToken;
+      if (typeof newId === "string" && newId && newId !== resolvedId) updates.external_instance_id = newId;
+      if (typeof newToken === "string" && newToken && newToken !== resolvedToken) updates.external_instance_token = newToken;
       if (alreadyConnected && instance.status !== "connected") {
         updates.status = "connected";
         updates.status_source = statusSource("connect-instance");
