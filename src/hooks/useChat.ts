@@ -1,10 +1,11 @@
 import { useEffect, useMemo, useRef } from "react";
-import { useQuery, useMutation, useQueryClient, useInfiniteQuery } from "@tanstack/react-query";
+import { useQuery, useMutation, useQueryClient, useInfiniteQuery, type InfiniteData } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
 import { useToast } from "@/hooks/use-toast";
 import { useAuth } from "@/contexts/AuthContext";
 import { useCompany } from "@/contexts/CompanyContext";
-import { getLocalPins, getLocalArchived, getLocalFavorites } from "@/hooks/useConversationActions";
+import { getLocalPins, getLocalArchived, getLocalFavorites, removeLocalFavorite } from "@/hooks/useConversationActions";
+import { hidesResolved, isGroupConversation, normalizeSearchTerm } from "@/lib/chat/chatHelpers";
 
 export interface ChatConversation {
   id: string;
@@ -68,6 +69,7 @@ export interface ChatMessage {
   message_id: string | null;
   reaction?: string | null;
   created_at: string;
+  metadata?: Record<string, any> | null;
 }
 
 export interface PipelineStage {
@@ -94,7 +96,21 @@ export interface ChatFilters {
   search?: string;
 }
 
-import { AdvancedChatFilters, normalizeFilters } from "@/types/chatFilterTypes";
+import { AdvancedChatFilters, getActiveCategoryCount, normalizeFilters } from "@/types/chatFilterTypes";
+
+/** Ordem usada no banco. A paginação precisa andar pela mesma coluna e no mesmo sentido. */
+function getServerSort(filters?: AdvancedChatFilters): {
+  column: "waiting_since" | "last_message_at" | "created_at";
+  ascending: boolean;
+} {
+  if (filters?.waitingOnly) return { column: "waiting_since", ascending: true };
+  switch (filters?.sortBy) {
+    case "last_message_asc": return { column: "last_message_at", ascending: true };
+    case "created_desc": return { column: "created_at", ascending: false };
+    case "created_asc": return { column: "created_at", ascending: true };
+    default: return { column: "last_message_at", ascending: false };
+  }
+}
 
 export function useChat(filters?: AdvancedChatFilters | ChatFilters, activeConversationId?: string | null) {
   const { toast } = useToast();
@@ -133,19 +149,62 @@ export function useChat(filters?: AdvancedChatFilters | ChatFilters, activeConve
     return normalizeFilters(filters as AdvancedChatFilters);
   }, [filters]);
 
+  // Favoritas do usuário (banco). As que ficaram só neste navegador são enviadas para o banco uma vez.
+  const { data: userFavorites = [] } = useQuery({
+    queryKey: ["chat-favorites", activeCompanyId, user?.id],
+    queryFn: async () => {
+      if (!activeCompanyId || !user) return [];
+      const local = getLocalFavorites(activeCompanyId, user.id);
+      const { data, error } = await supabase
+        .from("chat_conversation_favorites" as any)
+        .select("conversation_id")
+        .eq("company_id", activeCompanyId)
+        .eq("user_id", user.id);
+      if (error) return local;
+
+      const saved = (data || []).map((f: any) => f.conversation_id as string);
+      const missing = local.filter((id) => !saved.includes(id));
+      if (missing.length > 0) {
+        const { data: existing, error: existingError } = await supabase
+          .from("chat_conversations")
+          .select("id")
+          .in("id", missing);
+        if (existingError) return [...saved, ...missing];
+        const rows = (existing || []).map((c) => ({ company_id: activeCompanyId, conversation_id: c.id, user_id: user.id }));
+        if (rows.length > 0) {
+          const { error: upsertError } = await supabase
+            .from("chat_conversation_favorites" as any)
+            .upsert(rows, { onConflict: "conversation_id,user_id" });
+          if (upsertError) return [...saved, ...missing];
+        }
+        saved.push(...rows.map((row) => row.conversation_id));
+      }
+      local.forEach((id) => removeLocalFavorite(activeCompanyId, user.id, id));
+      return saved;
+    },
+    enabled: !!activeCompanyId && !!user,
+  });
+
+  const favoritesOnly = Boolean((filters as AdvancedChatFilters | undefined)?.favoritesOnly);
+
   // 1. Fetch Conversations
   const {
     data: conversationsData,
     isLoading: isConversationsLoading,
+    isPlaceholderData: isRefreshingConversations,
     fetchNextPage: fetchNextConversations,
     hasNextPage: hasNextConversations,
     isFetchingNextPage: isFetchingNextConversations,
     refetch: refetchConversations,
   } = useInfiniteQuery({
-    queryKey: ["chat-conversations", activeCompanyId, normalizedFilters],
-    initialPageParam: null as { last_message_at: string; id: string } | null,
-    queryFn: async ({ pageParam }) => {
+    queryKey: ["chat-conversations", activeCompanyId, normalizedFilters, favoritesOnly ? [...userFavorites].sort() : null],
+    initialPageParam: null as { value: string; id: string } | null,
+    // Ao buscar ou filtrar, mantém a lista anterior na tela até chegar a nova (só da mesma empresa).
+    placeholderData: (previous: InfiniteData<ChatConversation[], any> | undefined, previousQuery: any) =>
+      previousQuery?.queryKey[1] === activeCompanyId ? previous : undefined,
+    queryFn: async ({ pageParam }): Promise<ChatConversation[]> => {
       if (!activeCompanyId) return [];
+      if (favoritesOnly && userFavorites.length === 0) return [];
 
       const executeQuery = async (includeArchiveFields: boolean) => {
         let selectStr = `
@@ -191,6 +250,10 @@ export function useChat(filters?: AdvancedChatFilters | ChatFilters, activeConve
             query = query.or("is_archived.is.null,is_archived.eq.false");
           }
         }
+
+        if (favoritesOnly) query = query.in("id", userFavorites);
+        if (hidesResolved(advFilters)) query = query.neq("status", "resolved");
+        if (advFilters?.waitingOnly) query = query.not("waiting_since", "is", null);
 
         // 0.1 Conversation Type (All / Individual Leads / Groups)
         if (advFilters?.conversationType === "group") {
@@ -367,12 +430,14 @@ export function useChat(filters?: AdvancedChatFilters | ChatFilters, activeConve
 
         // 7. Search Filter (Text)
         if (filters?.search && filters.search.trim()) {
-          const s = filters.search.trim();
+          const s = normalizeSearchTerm(filters.search);
+          if (!s) return { data: [], error: null };
           const { data: matchedLeads } = await supabase
             .from("leads")
             .select("id")
             .eq("company_id", activeCompanyId)
-            .or(`name.ilike.%${s}%,phone.ilike.%${s}%,email.ilike.%${s}%`);
+            .or(`name.ilike.%${s}%,phone.ilike.%${s}%,email.ilike.%${s}%`)
+            .limit(150);
 
           const leadIds = (matchedLeads || []).map(l => l.id);
           const searchOrs = [
@@ -386,24 +451,15 @@ export function useChat(filters?: AdvancedChatFilters | ChatFilters, activeConve
           query = query.or(searchOrs.join(","));
         }
 
+        const { column, ascending } = getServerSort(advFilters);
+
         // Pagination cursor
         if (pageParam) {
-          query = query.or(`last_message_at.lt.${pageParam.last_message_at},and(last_message_at.eq.${pageParam.last_message_at},id.lt.${pageParam.id})`);
+          const op = ascending ? "gt" : "lt";
+          query = query.or(`${column}.${op}.${pageParam.value},and(${column}.eq.${pageParam.value},id.${op}.${pageParam.id})`);
         }
 
-        // Sort Order
-        const sortBy = advFilters?.sortBy || "last_message_desc";
-        const limit = 30;
-
-        if (sortBy === "last_message_asc") {
-          query = query.order("last_message_at", { ascending: true }).order("id", { ascending: true }).limit(limit);
-        } else if (sortBy === "created_desc") {
-          query = query.order("created_at", { ascending: false }).order("id", { ascending: false }).limit(limit);
-        } else if (sortBy === "created_asc") {
-          query = query.order("created_at", { ascending: true }).order("id", { ascending: true }).limit(limit);
-        } else {
-          query = query.order("last_message_at", { ascending: false }).order("id", { ascending: false }).limit(limit);
-        }
+        query = query.order(column, { ascending }).order("id", { ascending }).limit(30);
 
         return await query;
       };
@@ -430,7 +486,8 @@ export function useChat(filters?: AdvancedChatFilters | ChatFilters, activeConve
     getNextPageParam: (lastPage) => {
       if (!lastPage || lastPage.length < 30) return undefined;
       const last = lastPage[lastPage.length - 1];
-      return { last_message_at: last.last_message_at, id: last.id };
+      const value = last[getServerSort(filters as AdvancedChatFilters | undefined).column];
+      return value ? { value, id: last.id } : undefined;
     },
     enabled: !!activeCompanyId && !!user,
     staleTime: 0,
@@ -454,16 +511,6 @@ export function useChat(filters?: AdvancedChatFilters | ChatFilters, activeConve
 
       const localPins = getLocalPins(activeCompanyId, user.id);
       return Array.from(new Set([...dbPins, ...localPins]));
-    },
-    enabled: !!activeCompanyId && !!user,
-  });
-
-  // Fetch User Favorites (from local storage)
-  const { data: userFavorites = [] } = useQuery({
-    queryKey: ["chat-favorites", activeCompanyId, user?.id],
-    queryFn: async () => {
-      if (!activeCompanyId || !user) return [];
-      return getLocalFavorites(activeCompanyId, user.id);
     },
     enabled: !!activeCompanyId && !!user,
   });
@@ -594,7 +641,74 @@ export function useChat(filters?: AdvancedChatFilters | ChatFilters, activeConve
     staleTime: 10000,
   });
 
-  const rawConversations = useMemo(() => conversationsData?.pages.flat() || [], [conversationsData]);
+  // Fixadas aparecem sempre na visão padrão, mesmo antigas (fora das 30 primeiras) ou resolvidas.
+  const showPinned = useMemo(() => {
+    const f = (filters || {}) as AdvancedChatFilters;
+    return hidesResolved(f) && !f.waitingOnly && getActiveCategoryCount(f) === 0;
+  }, [filters]);
+  const { data: pinnedConversationRows = [] } = useQuery({
+    queryKey: ["chat-pinned-conversations", activeCompanyId, [...userPins].sort()],
+    queryFn: async () => {
+      if (!activeCompanyId || userPins.length === 0) return [];
+      const { data, error } = await supabase
+        .from("chat_conversations")
+        .select(`
+          id, company_id, lead_id, contact_phone, contact_name, instance_id, status, operator_id, unread_count,
+          last_message_preview, last_message_at, tags, waiting_since, created_at, updated_at,
+          is_archived, archived_at, archived_by,
+          lead:leads(id, name, phone, email, tags, custom_fields),
+          operator:profiles(id, full_name, email),
+          instance:instances(id, name, phone, provider, status)
+        `)
+        .eq("company_id", activeCompanyId)
+        .in("id", userPins);
+      if (error) throw error;
+      return (data || []) as unknown as ChatConversation[];
+    },
+    enabled: !!activeCompanyId && !!user && showPinned && userPins.length > 0,
+    refetchInterval: 5000,
+  });
+
+  const rawConversations = useMemo(() => {
+    const rows = conversationsData?.pages.flat() || [];
+    if (!showPinned || pinnedConversationRows.length === 0) return rows;
+    const loaded = new Set(rows.map((c) => c.id));
+    return [...rows, ...pinnedConversationRows.filter((c) => userPins.includes(c.id) && !loaded.has(c.id))];
+  }, [conversationsData, pinnedConversationRows, showPinned, userPins]);
+
+  // Total de conversas não lidas da empresa (antes contava só as que já tinham sido carregadas).
+  const { data: unreadRows } = useQuery({
+    queryKey: ["chat-unread-total", activeCompanyId],
+    queryFn: async () => {
+      if (!activeCompanyId) return [];
+      const { data, error } = await supabase
+        .from("chat_conversations")
+        .select("id, lead_id, contact_phone, lead:leads(phone, custom_fields)")
+        .eq("company_id", activeCompanyId)
+        .gt("unread_count", 0)
+        .neq("status", "resolved")
+        .or("is_archived.is.null,is_archived.eq.false")
+        .limit(1000);
+      if (error) throw error;
+      return (data || []) as any[];
+    },
+    enabled: !!activeCompanyId && !!user,
+    refetchInterval: 10000,
+  });
+  const unreadTotal = useMemo(() => {
+    const keys = new Set<string>();
+    (unreadRows || []).forEach((c) => {
+      if (isGroupConversation(c)) {
+        const phone = (c.lead?.phone || c.contact_phone || "").toLowerCase();
+        const clean = phone.replace("@g.us", "").replace("-group", "").trim();
+        if (allowedCrmGroupJids.has(phone) || allowedCrmGroupJids.has(clean)) keys.add(clean);
+      } else {
+        keys.add(c.lead_id || c.id);
+      }
+    });
+    return keys.size;
+  }, [unreadRows, allowedCrmGroupJids]);
+
   const pinnedSet = useMemo(() => new Set(userPins), [userPins]);
   const favoritesSet = useMemo(() => new Set(userFavorites), [userFavorites]);
   const mutedSet = useMemo(() => new Set(mutedConversationIds), [mutedConversationIds]);
@@ -655,9 +769,9 @@ export function useChat(filters?: AdvancedChatFilters | ChatFilters, activeConve
         if (convType === "individual" && isGrp) return false;
       }
 
-      if ((filters as AdvancedChatFilters)?.favoritesOnly && !c.is_favorite) {
-        return false;
-      }
+      if (favoritesOnly && !c.is_favorite) return false;
+      if ((filters as AdvancedChatFilters)?.waitingOnly && (isGrp || !c.waiting_since)) return false;
+      if (hidesResolved(filters as AdvancedChatFilters) && c.status === "resolved" && !(showPinned && c.is_pinned)) return false;
 
       return true;
     });
@@ -684,7 +798,7 @@ export function useChat(filters?: AdvancedChatFilters | ChatFilters, activeConve
       if (!a.is_pinned && b.is_pinned) return 1;
       return 0;
     });
-  }, [rawConversations, pinnedSet, favoritesSet, mutedSet, activeCompanyId, filters, allowedCrmGroupJids, folderGroupJidsMap]);
+  }, [rawConversations, pinnedSet, favoritesSet, mutedSet, activeCompanyId, filters, favoritesOnly, showPinned, allowedCrmGroupJids, folderGroupJidsMap]);
 
   // Auto-sync CRM groups into chat_conversations
   useQuery({
@@ -999,6 +1113,17 @@ export function useChat(filters?: AdvancedChatFilters | ChatFilters, activeConve
     },
   });
 
+  // Reflete a mudança na lista na hora e depois confirma com o banco.
+  const patchConversation = (id: string, changes: Partial<ChatConversation>) => {
+    queryClient.setQueriesData({ queryKey: ["chat-conversations", activeCompanyId] }, (old: any) =>
+      old?.pages
+        ? { ...old, pages: old.pages.map((page: any[]) => page.map((c) => (c.id === id ? { ...c, ...changes } : c))) }
+        : old,
+    );
+    ["chat-conversations", "chat-pinned-conversations", "chat-conversation-direct", "chat-lead-conversations", "chat-unread-total"]
+      .forEach((key) => queryClient.invalidateQueries({ queryKey: [key] }));
+  };
+
   // 5. Update Conversation Status (e.g. resolve, mark waiting)
   const updateConversationStatusMutation = useMutation({
     mutationFn: async ({
@@ -1023,8 +1148,15 @@ export function useChat(filters?: AdvancedChatFilters | ChatFilters, activeConve
       if (error) throw error;
       return data;
     },
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["chat-conversations", activeCompanyId] });
+    onSuccess: (updated) => {
+      patchConversation(updated.id, {
+        status: updated.status as ChatConversation["status"],
+        unread_count: updated.unread_count,
+        waiting_since: updated.waiting_since,
+      });
+    },
+    onError: (error: Error) => {
+      toast({ title: "Não foi possível mudar o status", description: error.message, variant: "destructive" });
     },
   });
 
@@ -1060,8 +1192,11 @@ export function useChat(filters?: AdvancedChatFilters | ChatFilters, activeConve
 
       return data;
     },
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["chat-conversations", activeCompanyId] });
+    onSuccess: (updated) => {
+      patchConversation(updated.id, {
+        operator_id: updated.operator_id,
+        status: updated.status as ChatConversation["status"],
+      });
     },
   });
 
@@ -1135,7 +1270,12 @@ export function useChat(filters?: AdvancedChatFilters | ChatFilters, activeConve
 
   // 8. Create Conversation
   const createConversationMutation = useMutation({
-    mutationFn: async ({ leadId, instanceId }: { leadId: string; instanceId?: string }) => {
+    mutationFn: async ({ leadId, instanceId, contactPhone, contactName }: {
+      leadId: string;
+      instanceId?: string;
+      contactPhone?: string;
+      contactName?: string;
+    }) => {
       if (!activeCompanyId) throw new Error("Sem empresa ativa");
       
       let query = supabase
@@ -1182,6 +1322,7 @@ export function useChat(filters?: AdvancedChatFilters | ChatFilters, activeConve
           instance_id: instanceId || null,
           status: "open",
           unread_count: 0,
+          ...(contactPhone ? { contact_phone: contactPhone, contact_name: contactName || null } : {}),
         })
         .select(`
           id,
@@ -1396,6 +1537,8 @@ export function useChat(filters?: AdvancedChatFilters | ChatFilters, activeConve
     pipelineStages,
     templates,
     isConversationsLoading,
+    isRefreshingConversations,
+    unreadTotal,
     isStagesLoading,
     isTemplatesLoading,
     refetchConversations,
@@ -1524,7 +1667,7 @@ export function useChatMessages(conversationId?: string) {
       if (error) throw error;
     },
     onSuccess: (_, id) => {
-      // Opcional: atualizar o cache local para refletir imediatamente sem refetch
+      queryClient.invalidateQueries({ queryKey: ["chat-unread-total"] });
     }
   });
 

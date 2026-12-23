@@ -204,7 +204,8 @@ export default function ConversationActionsMenu({
                 if (onOpenTagSelector) {
                   onOpenTagSelector();
                 } else {
-                  setTagPopoverOpen(true);
+                  // Só depois que o menu fecha: ao fechar ele devolve o foco, o que fecharia a janela de tags.
+                  setTimeout(() => setTagPopoverOpen(true), 150);
                 }
               }}
               className="text-xs font-semibold py-2 rounded-lg cursor-pointer flex items-center gap-2.5"
@@ -241,13 +242,15 @@ export default function ConversationActionsMenu({
         </DropdownMenuContent>
       </DropdownMenu>
 
-      {/* Hidden popover for TagSelector when opened from menu */}
-      {conversation.lead_id && (
+      {/* Janela de tags, aberta pelo item "Etiquetar" */}
+      {conversation.lead_id && tagPopoverOpen && (
         <TagSelectorPopover
           leadId={conversation.lead_id}
           currentTags={conversation.lead?.tags || conversation.tags || []}
-          trigger={<span className="hidden" />}
-          align="start"
+          trigger={<span className="block h-0 w-0" />}
+          align="end"
+          open={tagPopoverOpen}
+          onOpenChange={setTagPopoverOpen}
         />
       )}
 

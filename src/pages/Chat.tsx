@@ -1,11 +1,11 @@
-import { useState, useEffect, useMemo } from "react";
+import { useState, useEffect, useMemo, useRef } from "react";
 import { useSearchParams, useParams, useNavigate, useLocation } from "react-router-dom";
-import { MessageSquare, RefreshCw, Loader2, Info, ChevronLeft, Smartphone, Radio, Eye, Zap, Pin, Archive, UserPlus, Users, Sparkles } from "lucide-react";
+import { MessageSquarePlus, Loader2, ChevronLeft, CheckCircle2, Radio, Pin, Search, Users, UserRound, PanelRight, Upload } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { useQuery } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
 import { useCompany } from "@/contexts/CompanyContext";
-import { useChat, useChatMessages, ChatFilters } from "@/hooks/useChat";
+import { useChat, useChatMessages } from "@/hooks/useChat";
 import { useInstances } from "@/hooks/useInstances";
 import { cn } from "@/lib/utils";
 import {
@@ -15,25 +15,24 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
-import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
+import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet";
 
 import { toast } from "sonner";
 import InboxList from "@/components/chat/InboxList";
 import { ChatCopilotView } from "@/components/chat/ChatCopilotView";
 import MessageThread from "@/components/chat/MessageThread";
 import ChatComposer from "@/components/chat/ChatComposer";
-import ChatSidebar, { ChatSidebarMode } from "@/components/chat/ChatSidebar";
-import QuickRepliesSidebarPanel from "@/components/chat/quick-replies/QuickRepliesSidebarPanel";
-import LeadContextPanel from "@/components/chat/LeadContextPanel";
-import GroupContextPanel from "@/components/chat/group/GroupContextPanel";
-import LeadPipelineSummary from "@/components/chat/pipeline/LeadPipelineSummary";
+import ChatSidebar from "@/components/chat/ChatSidebar";
+import ConversationSearch from "@/components/chat/ConversationSearch";
+import NewConversationDialog from "@/components/chat/NewConversationDialog";
 import ConversationActionsMenu from "@/components/chat/actions/ConversationActionsMenu";
 import { ChatHeaderTags } from "@/components/chat/tags/ChatHeaderTags";
-import { useConversationActions } from "@/hooks/useConversationActions";
-import { QuickReply } from "@/types/quickReplyTypes";
+import type { ChatConversation } from "@/hooks/useChat";
+import { formatContactName, formatPhone, isGroupConversation } from "@/lib/chat/chatHelpers";
 
 import { AdvancedChatFilters, DEFAULT_ADVANCED_CHAT_FILTERS } from "@/types/chatFilterTypes";
+
+const CARD_STORAGE_KEY = "qualify_chat_client_card";
 
 export default function Chat() {
   const { activeCompanyId, companies, setActiveCompany } = useCompany();
@@ -54,24 +53,22 @@ export default function Chat() {
     }
   }, [companyIdParam, activeCompanyId, companies, setActiveCompany]);
   const isCopilotActive = selectedConvId === "copilot-ia" || copilotParam === "true";
-  const [sidebarMode, setSidebarMode] = useState<ChatSidebarMode>(() => {
+  // Card do cliente na lateral: aberto por padrão e lembra a escolha ao trocar de conversa.
+  const [isCardOpen, setIsCardOpen] = useState(() => {
     try {
-      const saved = localStorage.getItem("qualify_chat_sidebar_mode");
-      if (saved === "hidden" || saved === "quick_replies" || saved === "lead_details") {
-        return saved;
-      }
-    } catch {}
-    return "quick_replies";
+      return localStorage.getItem(CARD_STORAGE_KEY) !== "closed";
+    } catch {
+      return true;
+    }
   });
-
-  const handleSetSidebarMode = (mode: ChatSidebarMode) => {
-    setSidebarMode(mode);
+  const toggleCard = (open: boolean) => {
+    setIsCardOpen(open);
     try {
-      localStorage.setItem("qualify_chat_sidebar_mode", mode);
-    } catch {}
+      localStorage.setItem(CARD_STORAGE_KEY, open ? "open" : "closed");
+    } catch {
+      // sem armazenamento, a escolha vale só até recarregar
+    }
   };
-
-  const [selectedQuickReply, setSelectedQuickReply] = useState<QuickReply | null>(null);
 
   // Sync selectedConvId whenever the route conversationId changes
   useEffect(() => {
@@ -84,9 +81,12 @@ export default function Chat() {
     }
   }, [routeConversationId, conversationIdParam, copilotParam]);
 
-  // Mobile Sheet states
-  const [mobileQuickRepliesOpen, setMobileQuickRepliesOpen] = useState(false);
   const [mobileLeadDetailsOpen, setMobileLeadDetailsOpen] = useState(false);
+  const [isSearchOpen, setIsSearchOpen] = useState(false);
+  const [targetMessageId, setTargetMessageId] = useState<string | null>(null);
+  const [newConversation, setNewConversation] = useState<{ open: boolean; phone: string }>({ open: false, phone: "" });
+  const [droppedFile, setDroppedFile] = useState<File | null>(null);
+  const [isDraggingFile, setIsDraggingFile] = useState(false);
 
   // Handle selection with URL sync and browser history integration
   const handleSelectConv = (id: string | null) => {
@@ -104,9 +104,12 @@ export default function Chat() {
     }
   };
 
-  // Reset sidebar to quick_replies when switching conversation
+  // Busca e janelas são da conversa que estava aberta
   useEffect(() => {
-    setSidebarMode("quick_replies");
+    setIsSearchOpen(false);
+    setTargetMessageId(null);
+    setDroppedFile(null);
+    setMobileLeadDetailsOpen(false);
   }, [selectedConvId]);
 
   const [filters, setFilters] = useState<AdvancedChatFilters>({
@@ -124,18 +127,19 @@ export default function Chat() {
     pipelineStages,
     templates,
     isConversationsLoading,
+    isRefreshingConversations,
+    unreadTotal,
     refetchConversations,
     sendMessage,
     isSending,
     updateConversationStatus,
     updateConversationInstance,
     assignOperator,
-    updateLeadStage,
     createConversation,
   } = useChat(filters, selectedConvId);
 
   const { instances = [] } = useInstances();
-  const { createLeadFromConversation, isCreatingLead } = useConversationActions();
+
 
   // Load selected conversation messages
   const {
@@ -220,7 +224,7 @@ export default function Chat() {
 
       if (error) {
         console.warn("[Chat] Direct conversation fetch error:", error);
-        return null;
+        throw error;
       }
       return data as unknown as ChatConversation;
     },
@@ -228,9 +232,21 @@ export default function Chat() {
     staleTime: 60000,
   });
 
+  // Ao filtrar ou resolver, a conversa aberta pode sair da lista: a última versão conhecida segura a tela
+  // até a busca direta responder (senão ela pisca e perde o áudio que estiver sendo gravado).
+  const lastSelectedRef = useRef<ChatConversation | null>(null);
   const selectedConv = useMemo(() => {
-    return conversations.find((c) => c.id === selectedConvId) || directConv || null;
-  }, [conversations, selectedConvId, directConv]);
+    if (!selectedConvId) return null;
+    const found =
+      conversations.find((c) => c.id === selectedConvId) ||
+      (directConv?.id === selectedConvId ? directConv : null);
+    if (found) lastSelectedRef.current = found;
+    // null = a busca respondeu que a conversa não existe mais (apagada ou de outra empresa).
+    if (!found && directConv === null) return null;
+    const last = lastSelectedRef.current;
+    return found || (last?.id === selectedConvId && last.company_id === activeCompanyId ? last : null);
+  }, [conversations, selectedConvId, directConv, activeCompanyId]);
+  const isGroup = isGroupConversation(selectedConv);
 
   // Find all conversations belonging to the currently selected lead from local conversations
   const leadConversations = useMemo(() => {
@@ -457,13 +473,60 @@ export default function Chat() {
     });
   };
 
-  const handleBackToInbox = () => {
-    if (window.history.state?.chatConversationId) {
-      window.history.back();
-    } else {
-      setSelectedConvId(null);
+  const handleBackToInbox = () => handleSelectConv(null);
+
+  // A lista mostra o contato uma vez só, mesmo com conversa em mais de uma conexão; resolver vale para todas.
+  const handleResolve = async () => {
+    if (!selectedConv) return;
+    const related = [selectedConv, ...allLeadConversations.filter((c) => c.id !== selectedConv.id && !isGroup)]
+      .filter((c) => c.status !== "resolved");
+    const isSameContact = (c: ChatConversation) =>
+      c.id === selectedConv.id || (!!selectedConv.lead_id && c.lead_id === selectedConv.lead_id);
+    const index = conversations.findIndex((c) => c.id === selectedConv.id);
+    const next = index < 0
+      ? undefined
+      : conversations.slice(index + 1).find((c) => !isSameContact(c)) ||
+        conversations.slice(0, index).reverse().find((c) => !isSameContact(c));
+
+    try {
+      await Promise.all(related.map((c) => updateConversationStatus({ conversationId: c.id, status: "resolved" })));
+    } catch {
+      return; // useChat já avisa a falha
+    }
+
+    // No celular volta para a lista; no computador segue para a próxima.
+    const isDesktop = window.matchMedia("(min-width: 768px)").matches;
+    handleSelectConv(isDesktop && next ? next.id : null);
+    toast.success("Conversa resolvida", {
+      action: {
+        label: "Desfazer",
+        onClick: () => {
+          Promise.all(related.map((c) => updateConversationStatus({ conversationId: c.id, status: c.status })))
+            .then(() => handleSelectConv(selectedConv.id))
+            .catch(console.error);
+        },
+      },
+    });
+  };
+
+  const handleAssign = async (value: string) => {
+    if (!selectedConv) return;
+    const operatorId = value === "none" ? null : value;
+    try {
+      await assignOperator({ conversationId: selectedConv.id, operatorId });
+      const name = operators.find((o) => o.id === operatorId)?.name;
+      toast.success(name ? `Conversa com ${name}` : "Conversa sem atendente");
+    } catch (err: any) {
+      toast.error(`Não foi possível transferir: ${err.message}`);
     }
   };
+
+  const openCard = () => {
+    if (window.matchMedia("(min-width: 1024px)").matches) toggleCard(!isCardOpen);
+    else setMobileLeadDetailsOpen(true);
+  };
+
+  const hasFiles = (e: React.DragEvent) => e.dataTransfer.types.includes("Files");
 
   return (
     <div className="flex h-full w-full overflow-hidden bg-background/30 backdrop-blur-md border-0 md:border border-border/10 rounded-none md:rounded-2xl shadow-xl">
@@ -493,15 +556,40 @@ export default function Chat() {
             fetchNextPage={fetchNextConversations}
             hasNextPage={hasNextConversations}
             isFetchingNextPage={isFetchingNextConversations}
+            unreadTotal={unreadTotal}
+            isRefreshing={isRefreshingConversations}
+            onNewConversation={(phone = "") => setNewConversation({ open: true, phone })}
           />
         )}
       </div>
 
       {/* 2. Chat Stream Column (Middle) */}
-      <div className={cn(
-        "flex-1 flex flex-col h-full min-h-0 bg-card/5 overflow-hidden relative min-w-0",
-        !selectedConvId ? "hidden md:flex" : "flex"
-      )}>
+      <div
+        className={cn(
+          "flex-1 flex flex-col h-full min-h-0 bg-card/5 overflow-hidden relative min-w-0",
+          !selectedConvId ? "hidden md:flex" : "flex"
+        )}
+        onDragOver={(e) => {
+          if (!hasFiles(e)) return;
+          e.preventDefault();
+          if (selectedConv && !isCopilotActive) setIsDraggingFile(true);
+        }}
+        onDragLeave={(e) => {
+          if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setIsDraggingFile(false);
+        }}
+        onDrop={(e) => {
+          if (!hasFiles(e)) return;
+          e.preventDefault();
+          setIsDraggingFile(false);
+          if (selectedConv && !isCopilotActive) setDroppedFile(e.dataTransfer.files[0] || null);
+        }}
+      >
+        {isDraggingFile && (
+          <div className="pointer-events-none absolute inset-2 z-40 flex flex-col items-center justify-center gap-2 rounded-2xl border-2 border-dashed border-primary bg-background/90 text-primary">
+            <Upload className="h-8 w-8" />
+            <p className="text-sm font-semibold">Solte para anexar</p>
+          </div>
+        )}
         {isCopilotActive ? (
           <ChatCopilotView onBack={handleBackToInbox} />
         ) : selectedConv ? (
@@ -523,108 +611,30 @@ export default function Chat() {
                     {selectedConv.is_pinned && (
                       <Pin className="h-3.5 w-3.5 text-amber-500 shrink-0 fill-amber-500/20" title="Conversa Fixada" />
                     )}
-                    {(() => {
-                      const p = selectedConv.lead?.phone || selectedConv.contact_phone || "";
-                      const c = (selectedConv.lead?.custom_fields as Record<string, any>) || {};
-                      const isGrp = p.length > 15 || p.includes("@g.us") || p.includes("-group") || c.is_group === true;
-                      return (
-                        <div
-                          onClick={() => setSidebarMode(prev => prev === "quick_replies" ? "lead_details" : "quick_replies")}
-                          className="flex items-center gap-1.5 min-w-0 cursor-pointer group"
-                          title={isGrp ? "Clique para ver dados do grupo" : "Clique para ver dados do lead"}
-                        >
-                          {isGrp && (
-                            <div className="p-0.5 rounded bg-purple-500/10 text-purple-600 shrink-0">
-                              <Users className="h-3.5 w-3.5" />
-                            </div>
-                          )}
-                          <h3 className="font-bold text-sm text-card-foreground leading-snug truncate group-hover:text-primary transition-colors">
-                            {selectedConv.lead?.name || (selectedConv.contact_name && selectedConv.contact_name !== "Grupo" ? selectedConv.contact_name : (isGrp ? "Grupo WhatsApp" : "Lead Sem Nome"))}
-                          </h3>
-                        </div>
-                      );
-                    })()}
+                    <button
+                      type="button"
+                      onClick={openCard}
+                      title={isGroup ? "Ver dados do grupo" : "Ver dados do cliente"}
+                      className="flex items-center gap-1.5 min-w-0 group text-left"
+                    >
+                      {isGroup && <Users className="h-4 w-4 shrink-0 text-muted-foreground" />}
+                      <h3 className="font-bold text-sm text-card-foreground leading-snug truncate group-hover:text-primary transition-colors">
+                        {formatContactName(
+                          selectedConv.lead?.name ||
+                          (selectedConv.contact_name && selectedConv.contact_name !== "Grupo" ? selectedConv.contact_name : (isGroup ? "Grupo WhatsApp" : "Contato sem nome"))
+                        )}
+                      </h3>
+                    </button>
+                    {selectedConv.status === "resolved" && (
+                      <span className="flex shrink-0 items-center gap-1 text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
+                        <CheckCircle2 className="h-3 w-3" /> Resolvida
+                      </span>
+                    )}
                     {selectedConv.is_archived && (
                       <span className="text-[10px] font-bold text-purple-600 bg-purple-500/10 px-1.5 py-0.2 rounded border border-purple-500/20 shrink-0">
                         Arquivada
                       </span>
                     )}
-
-                    {/* Desktop Action Buttons: Respostas Rápidas toggle + Eye button */}
-                    <div className="hidden lg:flex items-center gap-1">
-                      <TooltipProvider>
-                        <Tooltip>
-                          <TooltipTrigger asChild>
-                            <button
-                              type="button"
-                              onClick={() =>
-                                handleSetSidebarMode(sidebarMode === "quick_replies" ? "hidden" : "quick_replies")
-                              }
-                              className={cn(
-                                "p-1 rounded-lg transition-all duration-200 cursor-pointer shrink-0",
-                                sidebarMode === "quick_replies"
-                                  ? "bg-amber-500/20 text-amber-600 dark:text-amber-400 border border-amber-500/30 shadow-sm"
-                                  : "text-muted-foreground hover:text-foreground hover:bg-muted/50"
-                              )}
-                            >
-                              <Zap className="h-4 w-4 fill-current" />
-                            </button>
-                          </TooltipTrigger>
-                          <TooltipContent side="bottom" className="text-xs font-semibold z-[10000]">
-                            {sidebarMode === "quick_replies" ? "Ocultar respostas rápidas" : "Fixar respostas rápidas na lateral"}
-                          </TooltipContent>
-                        </Tooltip>
-
-                        <Tooltip>
-                          <TooltipTrigger asChild>
-                            <button
-                              type="button"
-                              onClick={() =>
-                                handleSetSidebarMode(sidebarMode === "lead_details" ? "hidden" : "lead_details")
-                              }
-                              className={cn(
-                                "p-1 rounded-lg transition-all duration-200 cursor-pointer shrink-0",
-                                sidebarMode === "lead_details"
-                                  ? "bg-primary/20 text-primary border border-primary/30 shadow-sm"
-                                  : "text-muted-foreground hover:text-foreground hover:bg-muted/50"
-                              )}
-                            >
-                              <Eye className="h-4 w-4" />
-                            </button>
-                          </TooltipTrigger>
-                          <TooltipContent side="bottom" className="text-xs font-semibold z-[10000]">
-                            {(() => {
-                              const p = selectedConv.lead?.phone || selectedConv.contact_phone || "";
-                              const c = (selectedConv.lead?.custom_fields as Record<string, any>) || {};
-                              const isGrp = p.length > 15 || p.includes("@g.us") || p.includes("-group") || c.is_group === true;
-                              return sidebarMode === "lead_details" 
-                                ? (isGrp ? "Ocultar dados do grupo" : "Ocultar detalhes do lead")
-                                : (isGrp ? "Ver dados do grupo" : "Ver detalhes do lead");
-                            })()}
-                          </TooltipContent>
-                        </Tooltip>
-                      </TooltipProvider>
-                    </div>
-
-                    {/* Mobile Eye / Details button */}
-                    <button
-                      type="button"
-                      onClick={() => setMobileLeadDetailsOpen(true)}
-                      className="lg:hidden p-1 rounded-lg text-muted-foreground hover:text-foreground hover:bg-muted/50 transition-colors shrink-0"
-                      title="Detalhes"
-                    >
-                      <Eye className="h-4 w-4" />
-                    </button>
-
-                    {/* Mobile Quick Replies trigger */}
-                    <button
-                      type="button"
-                      onClick={() => setMobileQuickRepliesOpen(true)}
-                      className="lg:hidden p-1 rounded-lg text-amber-500 hover:bg-amber-500/10 transition-colors shrink-0"
-                      title="Respostas Rápidas"
-                    >
-                      <Zap className="h-4 w-4 fill-amber-500/20" />
-                    </button>
                   </div>
 
                   {/* Below Name: Phone + Connection/Instance Selector */}
@@ -662,7 +672,7 @@ export default function Chat() {
                             }}
                             title={isGroup ? "Clique para copiar o ID do grupo" : "Clique para copiar o telefone"}
                           >
-                            {displayId}
+                            {isGroup ? displayId : formatPhone(displayId)}
                           </span>
                           <span className="text-muted-foreground/30 text-[10px] hidden sm:inline">•</span>
                         </>
@@ -733,6 +743,30 @@ export default function Chat() {
                         </SelectContent>
                       </Select>
                     </div>
+
+                    {/* Quem está atendendo / transferir */}
+                    <Select value={selectedConv.operator_id || "none"} onValueChange={handleAssign}>
+                      <SelectTrigger
+                        aria-label="Atendente"
+                        title="Atendente responsável"
+                        className="h-6 w-auto min-w-0 gap-1.5 rounded-lg border-border/50 bg-background/60 px-2 py-0.5 text-[11px] font-medium shadow-none focus:ring-0"
+                      >
+                        <div className="flex items-center gap-1 truncate">
+                          <UserRound className="h-3 w-3 shrink-0 text-muted-foreground" />
+                          <span className="max-w-[120px] truncate">
+                            {selectedConv.operator_id
+                              ? operators.find((o) => o.id === selectedConv.operator_id)?.name || selectedConv.operator?.full_name || "Atendente"
+                              : "Sem atendente"}
+                          </span>
+                        </div>
+                      </SelectTrigger>
+                      <SelectContent className="z-[9999]">
+                        <SelectItem value="none" className="text-xs text-muted-foreground">Sem atendente</SelectItem>
+                        {operators.map((o) => (
+                          <SelectItem key={o.id} value={o.id} className="text-xs">{o.name}</SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
                   </div>
 
                   {/* Permanent Tags Row (Option 2) */}
@@ -746,17 +780,37 @@ export default function Chat() {
               </div>
 
               {/* Status toggles & Conversation Actions Menu */}
-              <div className="flex items-center gap-1.5 md:gap-2 shrink-0">
+              <div className="flex items-center gap-1 md:gap-1.5 shrink-0">
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  onClick={() => setIsSearchOpen((open) => !open)}
+                  aria-label="Buscar nesta conversa"
+                  title="Buscar nesta conversa"
+                  className={cn("h-8 w-8 rounded-lg text-muted-foreground", isSearchOpen && "bg-primary/10 text-primary")}
+                >
+                  <Search className="h-4 w-4" />
+                </Button>
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  onClick={openCard}
+                  aria-label={isGroup ? "Dados do grupo" : "Dados do cliente"}
+                  title={isGroup ? "Dados do grupo" : "Dados do cliente"}
+                  className={cn("h-8 w-8 rounded-lg text-muted-foreground", isCardOpen && "lg:bg-primary/10 lg:text-primary")}
+                >
+                  <PanelRight className="h-4 w-4" />
+                </Button>
                 {selectedConv.status !== "resolved" ? (
                   <button
-                    onClick={() => updateConversationStatus({ conversationId: selectedConv.id, status: "resolved" })}
-                    className="px-2.5 py-1 rounded-full text-[11px] md:text-xs font-bold bg-green-500/10 hover:bg-green-500/20 text-green-500 border border-green-500/20 transition-all duration-300 cursor-pointer shadow-sm shadow-green-500/5 whitespace-nowrap"
+                    onClick={handleResolve}
+                    className="px-3 py-1.5 rounded-full text-xs font-semibold bg-emerald-600 hover:bg-emerald-700 text-white transition-colors whitespace-nowrap"
                   >
                     Resolver
                   </button>
                 ) : (
                   <button
-                    onClick={() => updateConversationStatus({ conversationId: selectedConv.id, status: "open" })}
+                    onClick={() => updateConversationStatus({ conversationId: selectedConv.id, status: "open" }).catch(console.error)}
                     className="px-2.5 py-1 rounded-full text-[11px] md:text-xs font-bold bg-blue-500/10 hover:bg-blue-500/20 text-blue-500 border border-blue-500/20 transition-all duration-300 cursor-pointer shadow-sm shadow-blue-500/5 whitespace-nowrap"
                   >
                     Reabrir
@@ -770,8 +824,21 @@ export default function Chat() {
               </div>
             </div>
 
+            {isSearchOpen && (
+              <ConversationSearch
+                key={selectedConv.id}
+                conversationId={selectedConv.id}
+                onSelectMessage={setTargetMessageId}
+                onClose={() => setIsSearchOpen(false)}
+              />
+            )}
+
             {/* Bubble Messages stream */}
             <MessageThread
+              operators={operators}
+              onResend={(msg) => handleSendMessage(msg.body || "", false, msg.media_url || undefined, msg.media_type || undefined)}
+              targetMessageId={targetMessageId}
+              onTargetReached={() => setTargetMessageId(null)}
               conversation={selectedConv}
               messages={messages}
               isLoading={isMessagesLoading}
@@ -786,96 +853,68 @@ export default function Chat() {
 
             {/* Message composer */}
             <ChatComposer
+              key={selectedConv.id}
               onSend={handleSendMessage}
               isSending={isSending}
               templates={templates}
               leadId={selectedConv?.lead?.id || selectedConv?.lead_id}
               conversation={selectedConv}
-              externalQuickReply={selectedQuickReply}
+              droppedFile={droppedFile}
+              onDroppedFileHandled={() => setDroppedFile(null)}
             />
           </>
         ) : (
-          <div className="flex-1 flex flex-col items-center justify-center p-8 text-center text-muted-foreground/60 space-y-4">
-            <div className="h-16 w-16 rounded-full bg-primary/10 flex items-center justify-center text-primary animate-bounce shadow-md">
-              <MessageSquare className="h-8 w-8" />
-            </div>
-            <div>
-              <h3 className="text-base font-bold text-card-foreground">Nenhuma conversa ativa</h3>
-              <p className="text-xs text-muted-foreground mt-1 max-w-xs mx-auto">
-                Selecione um contato na lista ao lado ou converse com seu assistente interno de IA.
-              </p>
-            </div>
-            <Button
-              onClick={() => handleSelectConv("copilot-ia")}
-              className="mt-3 bg-gradient-to-r from-purple-600 to-indigo-600 hover:from-purple-700 hover:to-indigo-700 text-white font-bold text-xs gap-2 rounded-xl h-9 px-4 shadow-md shadow-purple-500/20 cursor-pointer"
-            >
-              <Sparkles className="w-4 h-4" />
-              <span>Abrir Copiloto IA (13 Skills)</span>
-            </Button>
+          <div className="flex-1 flex flex-col items-center justify-center gap-4 p-8 text-center">
+            {selectedConvId && directConv === null ? (
+              <p className="text-sm text-muted-foreground">Esta conversa não existe mais. Escolha outra na lista.</p>
+            ) : selectedConvId ? (
+              <Loader2 className="h-6 w-6 animate-spin text-primary" />
+            ) : (
+              <>
+                <p className="text-sm text-muted-foreground">Escolha uma conversa na lista ou comece uma nova.</p>
+                <Button onClick={() => setNewConversation({ open: true, phone: "" })} className="gap-2 rounded-xl">
+                  <MessageSquarePlus className="h-4 w-4" />
+                  Nova conversa
+                </Button>
+              </>
+            )}
           </div>
         )}
       </div>
 
       {/* 3. Desktop Chat Sidebar Column (Right) */}
-      {selectedConv && !isCopilotActive && sidebarMode !== "hidden" && (
-        <div className="hidden lg:block h-full shrink-0 animate-in slide-in-from-right-2 duration-150">
+      {selectedConv && !isCopilotActive && isCardOpen && (
+        <div className="hidden lg:block h-full w-[340px] shrink-0 overflow-hidden">
           <ChatSidebar
             conversation={selectedConv}
             stages={pipelineStages}
-            sidebarMode={sidebarMode}
-            onSetSidebarMode={handleSetSidebarMode}
+            onClose={() => toggleCard(false)}
             onSelectConversation={handleSelectConv}
-            onSelectQuickReply={(reply) => {
-              setSelectedQuickReply(reply);
-              setTimeout(() => setSelectedQuickReply(null), 100);
-            }}
           />
         </div>
       )}
 
-      {/* Mobile Quick Replies Sheet */}
-      <Sheet open={mobileQuickRepliesOpen} onOpenChange={setMobileQuickRepliesOpen}>
-        <SheetContent side="bottom" className="h-[85dvh] p-0 rounded-t-3xl bg-background border-t border-border/40 z-[9999]">
-          <SheetHeader className="p-4 border-b border-border/40">
-            <SheetTitle className="text-sm font-bold flex items-center gap-2">
-              <Zap className="h-4 w-4 text-amber-500 fill-amber-500/20" />
-              <span>Respostas Rápidas</span>
-            </SheetTitle>
-          </SheetHeader>
-          <div className="h-[calc(85dvh-60px)] overflow-y-auto">
-            <QuickRepliesSidebarPanel
-              onSelectReply={(reply) => {
-                setSelectedQuickReply(reply);
-                setMobileQuickRepliesOpen(false);
-                setTimeout(() => setSelectedQuickReply(null), 100);
-              }}
-            />
-          </div>
-        </SheetContent>
-      </Sheet>
+      <NewConversationDialog
+        open={newConversation.open}
+        onOpenChange={(open) => setNewConversation((current) => ({ ...current, open }))}
+        initialPhone={newConversation.phone}
+        instances={instances}
+        createConversation={createConversation}
+        onCreated={handleSelectConv}
+      />
 
       {/* Mobile Details Sheet */}
       <Sheet open={mobileLeadDetailsOpen} onOpenChange={setMobileLeadDetailsOpen}>
         <SheetContent side="right" className="w-full sm:max-w-md p-0 bg-background border-l border-border/40 z-[9999] overflow-y-auto">
-          {selectedConv && (() => {
-            const p = selectedConv.lead?.phone || selectedConv.contact_phone || "";
-            const c = (selectedConv.lead?.custom_fields as Record<string, any>) || {};
-            const isGrp = p.length > 15 || p.includes("@g.us") || p.includes("-group") || c.is_group === true;
-
-            return isGrp ? (
-              <GroupContextPanel
-                conversation={selectedConv}
-                onClose={() => setMobileLeadDetailsOpen(false)}
-                onSelectConversation={handleSelectConv}
-              />
-            ) : (
-              <LeadContextPanel
-                conversation={selectedConv}
-                stages={pipelineStages}
-                onClose={() => setMobileLeadDetailsOpen(false)}
-              />
-            );
-          })()}
+          <SheetTitle className="sr-only">{isGroup ? "Dados do grupo" : "Dados do cliente"}</SheetTitle>
+          {selectedConv && (
+            <ChatSidebar
+              conversation={selectedConv}
+              stages={pipelineStages}
+              onClose={() => setMobileLeadDetailsOpen(false)}
+              onSelectConversation={handleSelectConv}
+            />
+          )}
         </SheetContent>
       </Sheet>
     </div>

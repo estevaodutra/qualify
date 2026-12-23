@@ -80,6 +80,9 @@ export function useConversationActions() {
     queryClient.invalidateQueries({ queryKey: ["chat-conversations"] });
     queryClient.invalidateQueries({ queryKey: ["chat-archived-count"] });
     queryClient.invalidateQueries({ queryKey: ["chat-pins"] });
+    queryClient.invalidateQueries({ queryKey: ["chat-pinned-conversations"] });
+    queryClient.invalidateQueries({ queryKey: ["chat-unread-total"] });
+    queryClient.invalidateQueries({ queryKey: ["chat-conversation-direct"] });
     queryClient.invalidateQueries({ queryKey: ["chat-favorites"] });
     queryClient.invalidateQueries({ queryKey: ["chat-muted-conversations"] });
   };
@@ -439,11 +442,18 @@ export function useConversationActions() {
   const favoriteMutation = useMutation({
     mutationFn: async ({ conversationId, isFavorite }: { conversationId: string; isFavorite: boolean }) => {
       if (!activeCompanyId || !user) throw new Error("Usuário ou empresa não selecionada");
-      if (isFavorite) {
-        saveLocalFavorite(activeCompanyId, user.id, conversationId);
-      } else {
-        removeLocalFavorite(activeCompanyId, user.id, conversationId);
-      }
+      const table = supabase.from("chat_conversation_favorites" as any);
+      const { error } = isFavorite
+        ? await table.upsert(
+            { company_id: activeCompanyId, conversation_id: conversationId, user_id: user.id },
+            { onConflict: "conversation_id,user_id" },
+          )
+        : await table.delete().eq("conversation_id", conversationId).eq("user_id", user.id);
+
+      // Banco indisponível: guarda no navegador; a próxima leitura das favoritas envia para o banco.
+      if (error && isFavorite) saveLocalFavorite(activeCompanyId, user.id, conversationId);
+      if (!isFavorite) removeLocalFavorite(activeCompanyId, user.id, conversationId);
+      if (error) console.warn("[useConversationActions] Favorita não gravada no banco:", error.message);
     },
     onSuccess: (_, { isFavorite }) => {
       toast.success(isFavorite ? "Conversa adicionada aos favoritos!" : "Conversa removida dos favoritos.");

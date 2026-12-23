@@ -1,6 +1,6 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { Loader2, FileText, Lock, MapPin, Check, CheckCheck, User, Play, Pause, Clock, AlertCircle, Volume2, VolumeX, UserPlus, UserMinus, MessageCircle, Info } from "lucide-react";
+import { Loader2, FileText, Lock, MapPin, Check, CheckCheck, User, Play, Pause, Clock, AlertCircle, Volume2, VolumeX, UserPlus, UserMinus, MessageCircle, Info, Copy, RotateCcw } from "lucide-react";
 import { ChatMessage, ChatConversation } from "@/hooks/useChat";
 import { useCompany } from "@/contexts/CompanyContext";
 import { useAuth } from "@/contexts/AuthContext";
@@ -8,6 +8,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
 import { toast } from "sonner";
 import { cn } from "@/lib/utils";
+import { formatDayLabel, isGroupConversation } from "@/lib/chat/chatHelpers";
 import { Dialog, DialogContent, DialogTrigger } from "@/components/ui/dialog";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 
@@ -19,6 +20,12 @@ interface MessageThreadProps {
   hasNextMessages?: boolean;
   isFetchingNextMessages?: boolean;
   onSelectConversation?: (id: string) => void;
+  /** Reenvia uma mensagem que falhou. */
+  onResend?: (message: ChatMessage) => Promise<unknown>;
+  operators?: Array<{ id: string; name: string }>;
+  /** Mensagem escolhida na busca: rola até ela, carregando o histórico se precisar. */
+  targetMessageId?: string | null;
+  onTargetReached?: () => void;
 }
 
 function formatPhoneNumber(phone: string): string {
@@ -176,20 +183,41 @@ function CustomAudioPlayer({
   const [speed, setSpeed] = useState(1);
   const [progress, setProgress] = useState(0);
   const [duration, setDuration] = useState(0);
+  const [failed, setFailed] = useState(!src);
+
+  useEffect(() => setFailed(!src), [src]);
 
   const togglePlay = () => {
-    if (audioRef.current) {
-      if (isPlaying) {
-        audioRef.current.pause();
-      } else {
-        audioRef.current.play();
-      }
-      setIsPlaying(!isPlaying);
+    const audio = audioRef.current;
+    if (!audio) return;
+    if (isPlaying) {
+      audio.pause();
+      return;
     }
+    // Um áudio por vez, como no WhatsApp.
+    document.querySelectorAll("audio").forEach((other) => other !== audio && other.pause());
+    audio.play().catch((err) => {
+      if (err?.name !== "AbortError") setFailed(true);
+    });
+  };
+
+  // Áudio gravado no navegador não informa a duração; ir até o fim faz o navegador calcular.
+  const handleMetadata = (audio: HTMLAudioElement) => {
+    if (Number.isFinite(audio.duration)) {
+      setDuration(audio.duration);
+      return;
+    }
+    audio.addEventListener("durationchange", function onChange() {
+      if (!Number.isFinite(audio.duration)) return;
+      audio.removeEventListener("durationchange", onChange);
+      setDuration(audio.duration);
+      audio.currentTime = 0;
+    });
+    audio.currentTime = 1e7;
   };
 
   const toggleSpeed = () => {
-    const nextSpeed = speed === 1 ? 2 : 1;
+    const nextSpeed = speed === 1 ? 1.5 : speed === 1.5 ? 2 : 1;
     setSpeed(nextSpeed);
     if (audioRef.current) audioRef.current.playbackRate = nextSpeed;
   };
@@ -202,7 +230,7 @@ function CustomAudioPlayer({
   };
 
   const formatTime = (seconds: number) => {
-    if (!seconds || isNaN(seconds)) return "0:00";
+    if (!seconds || !Number.isFinite(seconds)) return "0:00";
     const m = Math.floor(seconds / 60);
     const s = Math.floor(seconds % 60).toString().padStart(2, '0');
     return `${m}:${s}`;
@@ -223,17 +251,25 @@ function CustomAudioPlayer({
       )}
       
       <div className="flex items-center gap-2">
-        <button onClick={togglePlay} className={cn(
-          "h-10 w-10 flex items-center justify-center rounded-full shrink-0 transition-colors shadow-sm",
+        <button onClick={togglePlay} disabled={failed} aria-label={isPlaying ? "Pausar áudio" : "Ouvir áudio"} className={cn(
+          "h-10 w-10 flex items-center justify-center rounded-full shrink-0 transition-colors shadow-sm disabled:opacity-40",
           isOperator && !isInternal ? "bg-primary-foreground text-primary hover:bg-primary-foreground/90" : "bg-primary text-primary-foreground hover:bg-primary/90"
         )}>
           {isPlaying ? <Pause className="h-5 w-5" fill="currentColor" /> : <Play className="h-5 w-5 ml-1" fill="currentColor" />}
         </button>
         
         <div className="flex flex-col flex-1 mx-1 gap-1">
-          <div className="flex justify-between items-center text-[10px] font-bold opacity-90 px-0.5">
-            <span>{formatTime(audioRef.current?.currentTime || 0)}</span>
-            <span>{formatTime(duration)}</span>
+          <div className="flex justify-between items-center text-[11px] font-medium px-0.5">
+            {failed ? (
+              src
+                ? <a href={src} target="_blank" rel="noopener noreferrer" className="underline">Áudio não abriu aqui. Baixar</a>
+                : <span>Áudio indisponível</span>
+            ) : (
+              <>
+                <span>{formatTime(audioRef.current?.currentTime || 0)}</span>
+                <span>{duration ? formatTime(duration) : "carregando"}</span>
+              </>
+            )}
           </div>
           {/* Fake Progress */}
           <div className="h-1.5 bg-foreground/20 rounded-full overflow-hidden relative cursor-pointer group" onClick={(e) => {
@@ -260,7 +296,7 @@ function CustomAudioPlayer({
       
       {/* Time string and Status in corner */}
       <div className={cn(
-        "text-[9px] flex items-center justify-end gap-1 px-1 opacity-70",
+        "text-[11px] flex items-center justify-end gap-1 px-1 opacity-80",
         isOperator && !isInternal ? "text-primary-foreground/90" : "text-muted-foreground"
       )}>
         {timeString}
@@ -273,7 +309,7 @@ function CustomAudioPlayer({
             ) : status === "delivered" ? (
               <CheckCheck className="h-3 w-3 opacity-80" />
             ) : status === "read" ? (
-              <CheckCheck className="h-3 w-3 text-blue-400" />
+              <CheckCheck aria-label="Lida" className={cn("h-3.5 w-3.5", isInternal ? "text-blue-500" : "text-sky-300")} />
             ) : (status === "failed" || status === "error") ? (
               <TooltipProvider delayDuration={100}>
                 <Tooltip>
@@ -300,13 +336,17 @@ function CustomAudioPlayer({
         )}
       </div>
 
-      <audio 
-        ref={audioRef} 
-        src={src} 
-        onTimeUpdate={handleTimeUpdate} 
-        onEnded={() => setIsPlaying(false)} 
-        onLoadedMetadata={(e) => setDuration(e.currentTarget.duration)}
-        className="hidden" 
+      <audio
+        ref={audioRef}
+        src={src || undefined}
+        preload="metadata"
+        onTimeUpdate={handleTimeUpdate}
+        onPlay={() => setIsPlaying(true)}
+        onPause={() => setIsPlaying(false)}
+        onEnded={() => setIsPlaying(false)}
+        onLoadedMetadata={(e) => handleMetadata(e.currentTarget)}
+        onError={() => setFailed(true)}
+        className="hidden"
       />
     </div>
   );
@@ -341,7 +381,11 @@ export default function MessageThread({
   fetchNextMessages,
   hasNextMessages,
   isFetchingNextMessages,
-  onSelectConversation
+  onSelectConversation,
+  onResend,
+  operators = [],
+  targetMessageId,
+  onTargetReached,
 }: MessageThreadProps) {
   const { user } = useAuth();
   const navigate = useNavigate();
@@ -470,6 +514,62 @@ export default function MessageThread({
   const [showNewMessageButton, setShowNewMessageButton] = useState(false);
   const lastMessageId = messages[messages.length - 1]?.id;
   const prevLastMessageIdRef = useRef(lastMessageId);
+  const [resendingId, setResendingId] = useState<string | null>(null);
+  const [highlightedId, setHighlightedId] = useState<string | null>(null);
+  const firstMessageId = messages[0]?.id;
+  const lastSender = messages[messages.length - 1]?.sender_type;
+
+  // Histórico mais antigo entra em cima: mantém na tela o que a pessoa estava lendo.
+  const viewRef = useRef<{ first?: string; last?: string; height: number }>({ height: 0 });
+  useLayoutEffect(() => {
+    const container = containerRef.current;
+    if (!container) return;
+    const previous = viewRef.current;
+    const prepended = previous.first && previous.first !== firstMessageId && previous.last === lastMessageId;
+    if (prepended) container.scrollTop += container.scrollHeight - previous.height;
+    viewRef.current = { first: firstMessageId, last: lastMessageId, height: container.scrollHeight };
+  });
+
+  useEffect(() => {
+    if (!targetMessageId || isLoading) return;
+    const element = containerRef.current?.querySelector(`[data-message-id="${targetMessageId}"]`);
+    if (element) {
+      element.scrollIntoView({ block: "center" });
+      setHighlightedId(targetMessageId);
+      onTargetReached?.();
+    } else if (hasNextMessages) {
+      if (!isFetchingNextMessages) fetchNextMessages?.();
+    } else {
+      onTargetReached?.();
+    }
+  }, [targetMessageId, isLoading, messages.length, hasNextMessages, isFetchingNextMessages]);
+
+  useEffect(() => {
+    if (!highlightedId) return;
+    const timer = setTimeout(() => setHighlightedId(null), 2500);
+    return () => clearTimeout(timer);
+  }, [highlightedId]);
+
+  const handleCopy = async (text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      toast.success("Mensagem copiada");
+    } catch {
+      toast.error("O navegador não permitiu copiar.");
+    }
+  };
+
+  const handleResend = async (msg: ChatMessage) => {
+    if (!onResend || resendingId) return;
+    setResendingId(msg.id);
+    try {
+      await onResend(msg);
+    } catch (err) {
+      console.error("Erro ao reenviar mensagem:", err);
+    } finally {
+      setResendingId(null);
+    }
+  };
 
   // Auto-scroll to bottom of conversation initially or when receiving new message
   useEffect(() => {
@@ -486,7 +586,8 @@ export default function MessageThread({
       const container = containerRef.current;
       if (container) {
         const isNearBottom = container.scrollHeight - container.scrollTop - container.clientHeight < 150;
-        if (isNearBottom) {
+        // Mensagem que eu mandei: sempre desce até ela.
+        if (isNearBottom || lastSender === "operator") {
           bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
         } else {
           setShowNewMessageButton(true);
@@ -557,7 +658,14 @@ export default function MessageThread({
   }
 
   return (
-    <div ref={containerRef} className="flex-1 min-h-0 overflow-y-auto p-4 space-y-6 bg-background/20 scrollbar-thin">
+    <div
+      ref={containerRef}
+      onScroll={(e) => {
+        const el = e.currentTarget;
+        if (showNewMessageButton && el.scrollHeight - el.scrollTop - el.clientHeight < 80) setShowNewMessageButton(false);
+      }}
+      className="flex-1 min-h-0 overflow-y-auto [overflow-anchor:none] p-4 space-y-6 bg-background/20 scrollbar-thin"
+    >
       
       {/* Top intersection target for loading older messages */}
       <div ref={topRef} className="w-full flex justify-center py-2 h-10">
@@ -570,8 +678,8 @@ export default function MessageThread({
         <div key={date} className="space-y-4">
           {/* Date separator */}
           <div className="flex justify-center">
-            <span className="text-[10px] font-bold text-muted-foreground bg-muted/60 px-2.5 py-0.5 rounded-full uppercase tracking-wider shadow-sm">
-              {date}
+            <span className="text-[11px] font-medium text-muted-foreground bg-muted/60 px-2.5 py-0.5 rounded-full">
+              {formatDayLabel(msgs[0].created_at)}
             </span>
           </div>
 
@@ -581,13 +689,8 @@ export default function MessageThread({
             const isSystem = msg.sender_type === "system";
             const isInternal = msg.is_internal;
 
-            const phoneStr = conversation?.lead?.phone || conversation?.contact_phone || "";
-            const customFlds = (conversation?.lead?.custom_fields as Record<string, any>) || {};
-            const isGroupConv =
-              phoneStr.length > 15 ||
-              phoneStr.includes("@g.us") ||
-              phoneStr.includes("-group") ||
-              customFlds.is_group === true;
+            const isGroupConv = isGroupConversation(conversation);
+            const isFailed = isOperator && !isInternal && (msg.status as string === "failed" || msg.status as string === "error");
 
             if (isSystem) {
               if (!msg.body || !msg.body.trim()) return null;
@@ -600,16 +703,16 @@ export default function MessageThread({
               const extractedPhone = msg.error_message || (phoneMatch ? phoneMatch[0].replace(/\D/g, "") : null);
 
               return (
-                <div key={msg.id} className="flex justify-center my-2 animate-in fade-in zoom-in-95 duration-200">
+                <div key={msg.id} data-message-id={msg.id} className="flex justify-center my-2 animate-in fade-in zoom-in-95 duration-200">
                   <div className={cn(
                     "flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-medium shadow-xs border max-w-[90%] transition-colors",
                     isJoin && "bg-emerald-500/10 border-emerald-500/25 text-emerald-800 dark:text-emerald-300",
                     isLeave && "bg-rose-500/10 border-rose-500/25 text-rose-800 dark:text-rose-300",
-                    !isGroupEvent && "bg-slate-800/80 border-slate-700/60 text-slate-200"
+                    !isGroupEvent && "bg-muted/60 border-border/40 text-muted-foreground"
                   )}>
                     {isJoin && <UserPlus className="h-3.5 w-3.5 text-emerald-500 shrink-0" />}
                     {isLeave && <UserMinus className="h-3.5 w-3.5 text-rose-500 shrink-0" />}
-                    {!isGroupEvent && <Info className="h-3.5 w-3.5 text-slate-400 shrink-0" />}
+                    {!isGroupEvent && <Info className="h-3.5 w-3.5 shrink-0" />}
 
                     {(() => {
                       if (!isGroupConv || !extractedPhone) {
@@ -703,11 +806,14 @@ export default function MessageThread({
             return (
               <div
                 key={msg.id}
+                data-message-id={msg.id}
                 className={cn(
-                  "flex flex-col max-w-[70%] gap-1 animate-in fade-in duration-300",
-                  isOperator ? "ml-auto items-end" : "mr-auto items-start"
+                  "flex flex-col max-w-[85%] md:max-w-[70%] gap-1 rounded-2xl transition-shadow",
+                  isOperator ? "ml-auto items-end" : "mr-auto items-start",
+                  highlightedId === msg.id && "ring-2 ring-amber-400 ring-offset-2 ring-offset-background"
                 )}
               >
+                <div className={cn("group/msg relative max-w-full", msg.reaction && "mb-3")}>
                   {(msg.message_type === "audio" || msg.message_type === "voice") ? (
                   <CustomAudioPlayer 
                     src={msg.media_url || ""} 
@@ -721,11 +827,11 @@ export default function MessageThread({
                 ) : (
                   <div
                     className={cn(
-                      "p-3 rounded-2xl shadow-sm text-sm relative overflow-hidden",
+                      "p-3 rounded-2xl shadow-sm text-sm",
                       // Lead messages (received)
                       !isOperator && "bg-card border border-border/40 text-card-foreground rounded-tl-none",
                       // Operator public messages (sent)
-                      isOperator && !isInternal && "bg-gradient-to-r from-primary to-primary/80 text-primary-foreground rounded-tr-none",
+                      isOperator && !isInternal && "bg-primary text-primary-foreground rounded-tr-none [&_a]:text-inherit [&_svg]:text-current",
                       // Operator internal notes
                       isOperator && isInternal && "bg-yellow-500/10 border border-yellow-500/20 text-yellow-600 dark:text-yellow-400 rounded-tr-none"
                     )}
@@ -819,14 +925,14 @@ export default function MessageThread({
                         <div className="flex items-center gap-3 bg-background/20 p-2.5 rounded-lg border border-border/10 max-w-[240px]">
                           <FileText className="h-8 w-8 text-primary shrink-0" />
                           <div className="min-w-0 flex-1">
-                            <p className="text-xs font-semibold truncate text-foreground">
+                            <p className="text-xs font-semibold truncate">
                               {msg.body || "Documento"}
                             </p>
                             <a
                               href={msg.media_url || "#"}
                               target="_blank"
                               rel="noreferrer"
-                              className="text-[10px] font-bold text-primary hover:underline"
+                              className="text-xs font-semibold text-primary underline"
                             >
                               Visualizar / Baixar
                             </a>
@@ -842,13 +948,13 @@ export default function MessageThread({
                             <MapPin className="h-4 w-4 text-red-500" />
                             <span className="font-semibold text-xs">Localização</span>
                           </div>
-                          <p className="text-xs text-muted-foreground truncate">{msg.body || "Localização compartilhada"}</p>
+                          <p className="text-xs opacity-80 truncate">{msg.body || "Localização compartilhada"}</p>
                           {msg.media_url && (
                             <a
                               href={msg.media_url}
                               target="_blank"
                               rel="noreferrer"
-                              className="text-[10px] font-bold text-primary hover:underline pt-0.5"
+                              className="text-xs font-semibold text-primary underline pt-0.5"
                             >
                               Ver no Google Maps
                             </a>
@@ -857,13 +963,13 @@ export default function MessageThread({
                       );
                     }
 
-                    return <FormattedChatMessageText content={msg.body} />;
+                    return <FormattedChatMessageText content={msg.body || (msg.message_type === "contact" ? "👤 Contato compartilhado" : "📎 Arquivo")} />;
                   })()}
 
                   {/* Bubble Footer (Time & Status check) */}
                   <div
                     className={cn(
-                      "text-[9px] flex items-center justify-end gap-1 mt-1 opacity-70",
+                      "text-[11px] flex items-center justify-end gap-1 mt-1 opacity-80",
                       isOperator && !isInternal ? "text-primary-foreground/90" : "text-muted-foreground"
                     )}
                   >
@@ -873,13 +979,13 @@ export default function MessageThread({
                         {(msg.status === "pending" || msg.status === "sending") ? <Clock className="h-3 w-3 opacity-80 animate-pulse" /> :
                          msg.status === "sent" ? <Check className="h-3 w-3" /> :
                          msg.status === "delivered" ? <CheckCheck className="h-3 w-3 opacity-80" /> :
-                         msg.status === "read" ? <CheckCheck className="h-3 w-3 text-blue-400" /> :
+                         msg.status === "read" ? <CheckCheck aria-label="Lida" className={cn("h-3.5 w-3.5", isInternal ? "text-blue-500" : "!text-sky-300")} /> :
                          (msg.status === "failed" || msg.status === "error") ? (
                            <TooltipProvider delayDuration={100}>
                              <Tooltip>
                                <TooltipTrigger asChild>
                                  <span className="cursor-help inline-flex items-center">
-                                   <AlertCircle className="h-3.5 w-3.5 text-red-500 hover:text-red-400 transition-colors animate-pulse" />
+                                   <AlertCircle aria-label="Falha no envio" className="h-3.5 w-3.5 !text-red-300" />
                                  </span>
                                </TooltipTrigger>
                                <TooltipContent side="top" className="bg-destructive text-destructive-foreground text-xs max-w-xs p-2.5 rounded-xl shadow-xl border border-destructive-foreground/20 z-[9999]">
@@ -899,24 +1005,57 @@ export default function MessageThread({
                     )}
                   </div>
 
-                  {/* Reaction badge */}
+                </div>
+                )}
+
+                  {/* Reação e ações ficam fora do balão, para não serem cortadas */}
                   {msg.reaction && (
                     <div
                       className={cn(
-                        "absolute -bottom-2 z-10 px-1.5 py-0.5 rounded-full text-xs shadow-md border flex items-center justify-center animate-in zoom-in-50 duration-200 bg-background/95 border-border/80",
+                        "absolute -bottom-3 z-10 px-1.5 py-0.5 rounded-full text-xs shadow-md border bg-background border-border/80",
                         isOperator ? "left-2" : "right-2"
                       )}
                     >
                       <span className="leading-none">{msg.reaction}</span>
                     </div>
                   )}
+                  {msg.body?.trim() && (
+                    <button
+                      type="button"
+                      onClick={() => handleCopy(msg.body || "")}
+                      aria-label="Copiar mensagem"
+                      title="Copiar mensagem"
+                      className={cn(
+                        "absolute top-1 rounded-lg p-1.5 text-muted-foreground opacity-0 transition-opacity hover:bg-muted hover:text-foreground group-hover/msg:opacity-100 focus-visible:opacity-100",
+                        isOperator ? "right-full mr-1" : "left-full ml-1"
+                      )}
+                    >
+                      <Copy className="h-3.5 w-3.5" />
+                    </button>
+                  )}
                 </div>
+
+                {isFailed && (
+                  <div className="flex items-center gap-2 text-xs text-destructive">
+                    <span>Não enviada</span>
+                    {onResend && (
+                      <button
+                        type="button"
+                        disabled={resendingId === msg.id}
+                        onClick={() => handleResend(msg)}
+                        className="flex items-center gap-1 font-semibold underline underline-offset-2 disabled:opacity-50"
+                      >
+                        <RotateCcw className={cn("h-3 w-3", resendingId === msg.id && "animate-spin")} />
+                        Enviar de novo
+                      </button>
+                    )}
+                  </div>
                 )}
 
                 {/* Operator signature (for notes or multiple operator identification) */}
                 {isOperator && isInternal && (
-                  <span className="text-[9px] text-muted-foreground flex items-center gap-1 pr-1">
-                    <User className="h-2.5 w-2.5" /> Nota por Operador
+                  <span className="text-[11px] text-muted-foreground flex items-center gap-1 pr-1">
+                    <User className="h-3 w-3" /> Nota de {operators.find((o) => o.id === msg.sender_id)?.name || "atendente"}
                   </span>
                 )}
               </div>
@@ -933,7 +1072,7 @@ export default function MessageThread({
               setShowNewMessageButton(false);
               bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
             }}
-            className="bg-primary text-primary-foreground shadow-lg px-4 py-2 rounded-full text-sm font-semibold flex items-center gap-2 animate-bounce cursor-pointer hover:bg-primary/90 transition-colors"
+            className="bg-primary text-primary-foreground shadow-lg px-4 py-2 rounded-full text-sm font-semibold flex items-center gap-2 hover:bg-primary/90 transition-colors"
           >
             Novas mensagens <span className="text-lg leading-none">↓</span>
           </button>

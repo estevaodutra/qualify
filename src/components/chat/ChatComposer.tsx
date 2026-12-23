@@ -8,7 +8,9 @@ import { ChatTemplate, ChatConversation } from "@/hooks/useChat";
 import { useQuickReplies } from "@/hooks/useQuickReplies";
 import { QuickReply, QuickReplyContentType, QuickReplyAction } from "@/types/quickReplyTypes";
 import { resolveVariables } from "@/utils/variableResolver";
-import QuickRepliesPanelPopover from "./quick-replies/QuickRepliesPanelPopover";
+import QuickRepliesPanelPopover, { AutoSendBadge } from "./quick-replies/QuickRepliesPanelPopover";
+import EmojiPicker from "./EmojiPicker";
+import { findUnresolvedVariables, getSlashQuery, replaceSlashCommand } from "@/lib/chat/chatHelpers";
 import LeadExecutionsButton from "./executions/LeadExecutionsButton";
 import { cn } from "@/lib/utils";
 import { supabase } from "@/integrations/supabase/client";
@@ -22,20 +24,33 @@ interface ChatComposerProps {
   templates: ChatTemplate[];
   leadId?: string;
   conversation?: ChatConversation | null;
-  externalQuickReply?: QuickReply | null;
+  /** Arquivo solto em cima da conversa (arrastar e soltar). */
+  droppedFile?: File | null;
+  onDroppedFileHandled?: () => void;
 }
+
+interface Draft {
+  text: string;
+  isInternal: boolean;
+  attachedFile: { url: string; type: string; name: string } | null;
+}
+
+// Rascunho de cada conversa. A tela usa key={conversation.id}, então trocar de cliente começa com o campo
+// dele, e voltar recupera o que estava sendo escrito.
+const drafts = new Map<string, Draft>();
 
 type DropdownItem =
   | { type: 'quick_reply'; id: string; shortcut: string; title: string; body: string; data: QuickReply }
   | { type: 'template'; id: string; shortcut: string; title: string; body: string; data: ChatTemplate }
   | { type: 'workflow'; id: string; shortcut: string; title: string; body: string; data: any };
 
-export default function ChatComposer({ onSend, isSending, templates, leadId, conversation, externalQuickReply }: ChatComposerProps) {
+export default function ChatComposer({ onSend, isSending, templates, leadId, conversation, droppedFile, onDroppedFileHandled }: ChatComposerProps) {
   const { activeCompanyId } = useCompany();
   const { user } = useAuth();
   const queryClient = useQueryClient();
-  const [text, setText] = useState("");
-  const [isInternal, setIsInternal] = useState(false);
+  const draftKey = conversation?.id || "";
+  const [text, setText] = useState(() => drafts.get(draftKey)?.text || "");
+  const [isInternal, setIsInternal] = useState(() => drafts.get(draftKey)?.isInternal || false);
 
   // Quick Replies Hook
   const { quickReplies = [], groups = [], incrementUsage } = useQuickReplies();
@@ -100,11 +115,6 @@ export default function ChatComposer({ onSend, isSending, templates, leadId, con
     }
   }, [leadId, conversation?.id, conversation?.lead_id, conversation?.lead?.id, activeCompanyId]);
 
-  useEffect(() => {
-    if (externalQuickReply) {
-      applyQuickReply(externalQuickReply);
-    }
-  }, [externalQuickReply]);
 
   // Fetch lead data for context resolution
   const effectiveLeadId = resolvedLeadId || initialLeadId;
@@ -122,6 +132,17 @@ export default function ChatComposer({ onSend, isSending, templates, leadId, con
     enabled: !!effectiveLeadId,
   });
 
+  // Nome do atendente para as respostas rápidas (antes entrava o e-mail no lugar).
+  const { data: operatorName } = useQuery({
+    queryKey: ["chat-operator-name", user?.id],
+    queryFn: async () => {
+      const { data } = await supabase.from("profiles").select("full_name").eq("id", user!.id).maybeSingle();
+      return data?.full_name || (user?.user_metadata?.full_name as string | undefined) || null;
+    },
+    enabled: !!user,
+    staleTime: 300000,
+  });
+
   // Quick Replies & Workflows (Slash Commands)
   const [showDropdown, setShowDropdown] = useState(false);
   const [filteredItems, setFilteredItems] = useState<DropdownItem[]>([]);
@@ -130,7 +151,13 @@ export default function ChatComposer({ onSend, isSending, templates, leadId, con
 
   // File Upload State
   const [isUploading, setIsUploading] = useState(false);
-  const [attachedFile, setAttachedFile] = useState<{ url: string; type: string; name: string } | null>(null);
+  const [attachedFile, setAttachedFile] = useState<Draft["attachedFile"]>(() => drafts.get(draftKey)?.attachedFile || null);
+
+  useEffect(() => {
+    if (!draftKey) return;
+    if (text || attachedFile) drafts.set(draftKey, { text, isInternal, attachedFile });
+    else drafts.delete(draftKey);
+  }, [draftKey, text, isInternal, attachedFile]);
 
   // Audio Recording State
   const [recordingState, setRecordingState] = useState<'idle' | 'recording' | 'paused' | 'recorded'>('idle');
@@ -361,7 +388,7 @@ export default function ChatComposer({ onSend, isSending, templates, leadId, con
   const applyQuickReply = async (reply: QuickReply) => {
     const context = {
       lead: leadData || null,
-      operator: user ? { name: user.email, full_name: user.email } : null,
+      operator: operatorName ? { name: operatorName, full_name: operatorName, email: user?.email } : null,
     };
 
     const contentJson = reply.content_json as any;
@@ -427,24 +454,28 @@ export default function ChatComposer({ onSend, isSending, templates, leadId, con
 
     setShowDropdown(false);
 
-    if (autoSend) {
+    const missing = findUnresolvedVariables(sendText);
+    if (autoSend && missing.length > 0) {
+      toast.warning(`Falta preencher ${missing.join(", ")}. Complete o texto antes de enviar.`);
+    }
+
+    if (autoSend && missing.length === 0) {
       // Send immediately!
       try {
         await onSend(sendText, isInternal, sendMediaUrl, sendMediaType);
         incrementUsage(reply.id).catch(console.error);
         setPendingQuickReplyId(null);
-        setText("");
-        setAttachedFile(null);
+        // Tira só o comando "/": o que já estava escrito no campo continua lá.
+        setText((current) => replaceSlashCommand(current, ""));
         toast.success("Resposta rápida enviada!");
       } catch (err: any) {
+        // O aviso de falha já vem do envio (useChat).
         console.error("Auto send quick reply error:", err);
-        toast.error("Erro ao enviar resposta rápida automaticamente.");
       }
     } else {
       // Put into composer draft
       if (reply.content_type === "text" || reply.content_type === "link") {
-        const replaced = text.replace(/\/([^\s]*)$/, sendText);
-        setText(replaced !== text ? replaced : (text ? `${text}\n${sendText}` : sendText));
+        setText(getSlashQuery(text) !== null ? replaceSlashCommand(text, sendText) : (text ? `${text}\n${sendText}` : sendText));
       } else {
         if (sendMediaType) setAttachedFile({ url: sendMediaUrl!, type: sendMediaType, name: reply.name });
         if (isVNote) setIsVideoNote(true);
@@ -458,9 +489,8 @@ export default function ChatComposer({ onSend, isSending, templates, leadId, con
   const handleTextChange = (val: string) => {
     setText(val);
 
-    const match = val.match(/\/([^\s]*)$/);
-    if (match && !isInternal) {
-      const query = match[1].toLowerCase();
+    const query = getSlashQuery(val);
+    if (query !== null && !isInternal) {
       setTemplateSearch(query);
 
       // Match multimedia Quick Replies (prioritizing response name)
@@ -522,9 +552,14 @@ export default function ChatComposer({ onSend, isSending, templates, leadId, con
     }
   };
 
+  // Quem digita "/" antes de as respostas e os fluxos carregarem vê a lista assim que eles chegam
+  useEffect(() => {
+    if (getSlashQuery(text) !== null) handleTextChange(text);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [quickReplies.length, groups.length, templates?.length, workflows.length]);
+
   const selectTemplate = (template: ChatTemplate) => {
-    const replaced = text.replace(/\/([^\s]*)$/, template.body);
-    setText(replaced);
+    setText(replaceSlashCommand(text, template.body));
     setShowDropdown(false);
     textareaRef.current?.focus();
   };
@@ -580,8 +615,7 @@ export default function ChatComposer({ onSend, isSending, templates, leadId, con
       return;
     }
 
-    const replaced = text.replace(/\/([\w\-]*)$/, "");
-    setText(replaced);
+    setText(replaceSlashCommand(text, ""));
     setShowDropdown(false);
 
     const toastId = toast.loading(`Disparando workflow "${workflow.name}"...`);
@@ -605,10 +639,11 @@ export default function ChatComposer({ onSend, isSending, templates, leadId, con
   };
 
   // Upload handler
-  const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-
+  const uploadFile = async (file: File) => {
+    if (recordingState !== 'idle') {
+      toast.error("Termine ou descarte o áudio antes de anexar um arquivo.");
+      return;
+    }
     setIsUploading(true);
     try {
       const fileExt = file.name.split('.').pop();
@@ -647,7 +682,41 @@ export default function ChatComposer({ onSend, isSending, templates, leadId, con
     }
   };
 
+  useEffect(() => {
+    if (!droppedFile) return;
+    onDroppedFileHandled?.();
+    uploadFile(droppedFile);
+  }, [droppedFile]);
+
+  const handlePaste = (e: React.ClipboardEvent) => {
+    // Texto copiado do Word/Excel também traz uma imagem junto; aí vale o texto.
+    if (e.clipboardData.getData("text/plain")) return;
+    const file = e.clipboardData.files?.[0];
+    if (!file) return;
+    e.preventDefault();
+    uploadFile(file);
+  };
+
+  const insertEmoji = (emoji: string) => {
+    const field = textareaRef.current;
+    const start = field?.selectionStart ?? text.length;
+    const end = field?.selectionEnd ?? text.length;
+    setText(text.slice(0, start) + emoji + text.slice(end));
+    requestAnimationFrame(() => {
+      field?.focus();
+      field?.setSelectionRange(start + emoji.length, start + emoji.length);
+    });
+  };
+
   const handleSend = async () => {
+    // Enter repetido enquanto o envio anterior não terminou mandava a mensagem duas vezes.
+    if (isSending || isUploading) return;
+    const missing = isInternal ? [] : findUnresolvedVariables(text);
+    if (missing.length > 0) {
+      toast.error(`Preencha ${missing.join(", ")} antes de enviar: o cliente receberia o código.`);
+      return;
+    }
+
     let finalAudioBlob = audioBlob;
     if (recordingState === 'recording' || recordingState === 'paused') {
       finalAudioBlob = await finishRecordingAndGetBlob();
@@ -672,7 +741,10 @@ export default function ChatComposer({ onSend, isSending, templates, leadId, con
           .from("media")
           .upload(filePath, finalAudioBlob);
 
-        if (uploadError) throw uploadError;
+        if (uploadError) {
+          toast.error("Não foi possível enviar o áudio. Tente de novo.");
+          throw uploadError;
+        }
 
         const { data: { publicUrl } } = supabase.storage
           .from("media")
@@ -691,6 +763,7 @@ export default function ChatComposer({ onSend, isSending, templates, leadId, con
       }
 
       // reset states
+      drafts.delete(draftKey);
       setText("");
       setAttachedFile(null);
       setIsVideoNote(false);
@@ -698,8 +771,9 @@ export default function ChatComposer({ onSend, isSending, templates, leadId, con
       setRecordingState('idle');
       setRecordingTime(0);
     } catch (error) {
+      // O aviso de falha já vem do envio (useChat); o texto continua no campo para tentar de novo.
       console.error(error);
-      toast.error('Erro ao enviar mensagem');
+      setRecordingState((state) => (state === 'recording' || state === 'paused' ? 'recorded' : state));
     } finally {
       setIsUploading(false);
     }
@@ -796,8 +870,9 @@ export default function ChatComposer({ onSend, isSending, templates, leadId, con
                   <span className="font-bold text-foreground truncate">
                     {item.type === "quick_reply" ? `/${item.title || item.shortcut}` : item.type === "template" ? `/${item.shortcut}` : item.title}
                   </span>
+                  {item.type === "quick_reply" && <AutoSendBadge reply={item.data} />}
                   <span className={cn(
-                    "text-[9px] font-bold px-1.5 py-0.5 rounded-full shrink-0 border",
+                    "text-[10px] font-bold px-1.5 py-0.5 rounded-full shrink-0 border",
                     item.type === "quick_reply"
                       ? "bg-emerald-500/10 text-emerald-600 border-emerald-500/20 dark:text-emerald-400"
                       : item.type === "template"
@@ -869,7 +944,10 @@ export default function ChatComposer({ onSend, isSending, templates, leadId, con
           type="file"
           ref={fileInputRef}
           className="hidden"
-          onChange={handleFileUpload}
+          onChange={(e) => {
+            const file = e.target.files?.[0];
+            if (file) uploadFile(file);
+          }}
         />
       </div>
 
@@ -917,10 +995,13 @@ export default function ChatComposer({ onSend, isSending, templates, leadId, con
           size="icon"
           disabled={isUploading || recordingState !== 'idle'}
           onClick={() => fileInputRef.current?.click()}
+          aria-label="Anexar arquivo"
+          title="Anexar arquivo (ou cole com Ctrl+V)"
           className="h-9 w-9 shrink-0 text-muted-foreground hover:text-primary hover:bg-primary/10 mb-0.5 rounded-xl cursor-pointer"
         >
-          <Paperclip className="h-4.5 w-4.5" />
+          <Paperclip className="h-[18px] w-[18px]" />
         </Button>
+        <EmojiPicker onSelect={insertEmoji} disabled={recordingState !== 'idle'} />
 
         <div className="flex-1 min-w-0 relative flex items-center min-h-[40px]">
           {recordingState === 'idle' ? (
@@ -930,6 +1011,7 @@ export default function ChatComposer({ onSend, isSending, templates, leadId, con
               value={text}
               onChange={(e) => handleTextChange(e.target.value)}
               onKeyDown={handleKeyDown}
+              onPaste={handlePaste}
               placeholder={
                 isInternal
                   ? "Adicionar nota privada ao lead..."
@@ -1024,9 +1106,11 @@ export default function ChatComposer({ onSend, isSending, templates, leadId, con
             variant="ghost"
             size="icon"
             onClick={startRecording}
+            aria-label="Gravar áudio"
+            title="Gravar áudio"
             className="h-9 w-9 shrink-0 text-muted-foreground hover:text-primary hover:bg-primary/10 mb-0.5 rounded-xl cursor-pointer"
           >
-            <Mic className="h-4.5 w-4.5" />
+            <Mic className="h-[18px] w-[18px]" />
           </Button>
         )}
 
@@ -1052,9 +1136,9 @@ export default function ChatComposer({ onSend, isSending, templates, leadId, con
           }
         >
           {isSending ? (
-            <Loader2 className="h-4.5 w-4.5 animate-spin" />
+            <Loader2 className="h-[18px] w-[18px] animate-spin" />
           ) : (
-            <Send className="h-4.5 w-4.5 translate-x-[-1px] translate-y-[1px]" />
+            <Send className="h-[18px] w-[18px] translate-x-[-1px] translate-y-[1px]" />
           )}
         </Button>
       </div>

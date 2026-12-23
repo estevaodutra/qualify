@@ -22,7 +22,18 @@ import {
   AlertTriangle,
   BookOpen,
   Compass,
+  Pin,
+  PinOff,
+  Trash2,
 } from "lucide-react";
+import {
+  appendCopilotMessage,
+  clearCopilotSession,
+  COPILOT_HISTORY_LIMIT,
+  setCopilotPinned,
+  updateCopilotMessages,
+  useCopilotSession,
+} from "@/lib/chat/copilotSession";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { toast } from "sonner";
@@ -203,7 +214,15 @@ function parseInlineMarkdown(text: string): React.ReactNode[] {
   return elements;
 }
 
-export const ChatCopilotView: React.FC<ChatCopilotViewProps> = ({ onBack }) => {
+/** key por empresa e usuário: trocar de empresa começa outra conversa, sem levar o contexto da anterior. */
+export const ChatCopilotView: React.FC<ChatCopilotViewProps> = (props) => {
+  const { activeCompanyId } = useCompany();
+  const { user } = useAuth();
+  if (!activeCompanyId || !user) return null;
+  return <CopilotConversation key={`${activeCompanyId}:${user.id}`} {...props} companyId={activeCompanyId} userId={user.id} />;
+};
+
+const CopilotConversation: React.FC<ChatCopilotViewProps & { companyId: string; userId: string }> = ({ onBack, companyId, userId }) => {
   const { activeCompanyId, activeCompany } = useCompany();
   const { user } = useAuth();
   const { isSuperadmin } = useSuperadmin();
@@ -256,19 +275,20 @@ export const ChatCopilotView: React.FC<ChatCopilotViewProps> = ({ onBack }) => {
     enabled: !!activeCompanyId,
   });
 
-  const [messages, setMessages] = useState<CopilotMessage[]>([
-    {
-      id: "copilot-welcome",
-      sender: "ai",
-      text: `Olá! Eu sou o **Copiloto IA** da **${activeCompany?.name || "sua empresa"}**.\n\nComo posso ajudar você hoje com sua estratégia, roteiros ou ideias de conteúdo?`,
-      timestamp: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
-    },
-  ]);
+  const { session, pinned } = useCopilotSession<CopilotMessage>(companyId, userId);
+  const welcome: CopilotMessage = {
+    id: "copilot-welcome",
+    sender: "ai",
+    text: `Olá! Eu sou o **Copiloto IA** da **${activeCompany?.name || "sua empresa"}**.\n\nComo posso ajudar você hoje com sua estratégia, roteiros ou ideias de conteúdo?`,
+    timestamp: "",
+  };
+  const messages: CopilotMessage[] = session ? session.messages : [welcome];
+  const messageCount = messages.length;
 
   // Scroll suave para o final
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages, isThinking]);
+  }, [messageCount, isThinking]);
 
   // Auto-resize do textarea
   useEffect(() => {
@@ -327,7 +347,12 @@ export const ChatCopilotView: React.FC<ChatCopilotViewProps> = ({ onBack }) => {
       timestamp: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
     };
 
-    setMessages((prev) => [...prev, userMsg]);
+    // Só as últimas mensagens vão para a IA: resposta mais rápida e menos tokens cobrados.
+    const historyForAi = (session?.messages || []).slice(-COPILOT_HISTORY_LIMIT).map((m) => ({
+      role: (m.sender === "user" ? "user" : "assistant") as "user" | "assistant",
+      content: m.text,
+    }));
+    const startedAt = appendCopilotMessage(companyId, userId, userMsg) ?? undefined;
     setInputText("");
     setIsThinking(true);
 
@@ -354,13 +379,6 @@ export const ChatCopilotView: React.FC<ChatCopilotViewProps> = ({ onBack }) => {
       let agentPath: CopilotMessage["agentPath"] = undefined;
 
       try {
-        // Histórico recente para continuidade conversacional multi-turn
-        const historyForAi = messages
-          .filter((m) => m.id !== "copilot-welcome")
-          .map((m) => ({
-            role: (m.sender === "user" ? "user" : "assistant") as "user" | "assistant",
-            content: m.text,
-          }));
 
         // Decisão de Roteamento Agêntico: Criafy Content Agent vs Qualify Orchestrator
         const isContentOrIgQuery =
@@ -531,7 +549,7 @@ export const ChatCopilotView: React.FC<ChatCopilotViewProps> = ({ onBack }) => {
         agentPath,
       };
 
-      setMessages((prev) => [...prev, aiMsg]);
+      appendCopilotMessage(companyId, userId, aiMsg, { onlyIfStartedAt: startedAt });
     } finally {
       setIsThinking(false);
     }
@@ -569,7 +587,7 @@ export const ChatCopilotView: React.FC<ChatCopilotViewProps> = ({ onBack }) => {
         toast.success("Demanda criada na Central de Demandas!");
       }
 
-      setMessages((prev) =>
+      updateCopilotMessages<CopilotMessage>(companyId, userId, (prev) =>
         prev.map((m) => {
           if (m.id !== msgId) return m;
           const acts = [...(m.actions || [])];
@@ -614,7 +632,7 @@ export const ChatCopilotView: React.FC<ChatCopilotViewProps> = ({ onBack }) => {
             <div className="w-10 h-10 rounded-full bg-gradient-to-tr from-purple-600 to-indigo-600 text-white flex items-center justify-center shadow-xs">
               <Sparkles className="w-5 h-5" />
             </div>
-            <span className="absolute bottom-0 right-0 w-3 h-3 rounded-full bg-emerald-500 ring-2 ring-background" title="Online" />
+
           </div>
 
           <div className="space-y-0.5 min-w-0 flex-1">
@@ -702,6 +720,27 @@ export const ChatCopilotView: React.FC<ChatCopilotViewProps> = ({ onBack }) => {
             </button>
           </div>
 
+          <Button
+            variant="ghost"
+            size="icon"
+            onClick={() => setCopilotPinned(companyId, userId, !pinned)}
+            aria-label={pinned ? "Desafixar o Copiloto" : "Fixar o Copiloto no topo"}
+            title={pinned ? "Desafixar o Copiloto" : "Fixar o Copiloto no topo"}
+            className="h-8 w-8 rounded-lg text-muted-foreground"
+          >
+            {pinned ? <PinOff className="h-4 w-4" /> : <Pin className="h-4 w-4" />}
+          </Button>
+          <Button
+            variant="ghost"
+            size="icon"
+            disabled={!session}
+            onClick={() => clearCopilotSession(companyId, userId)}
+            aria-label="Limpar conversa"
+            title="Limpar conversa agora"
+            className="h-8 w-8 rounded-lg text-muted-foreground"
+          >
+            <Trash2 className="h-4 w-4" />
+          </Button>
         </div>
       </div>
 
@@ -903,6 +942,12 @@ export const ChatCopilotView: React.FC<ChatCopilotViewProps> = ({ onBack }) => {
           );
         })}
 
+        <p className="text-center text-[11px] text-muted-foreground">
+          {session
+            ? `Esta conversa é apagada ${new Date(session.startedAt + 24 * 60 * 60 * 1000).toLocaleString("pt-BR", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" })}.`
+            : "A conversa fica só neste navegador e é apagada 24 horas depois da primeira mensagem."}
+        </p>
+
         {isThinking && (
           <div className="flex items-center gap-2 text-xs text-muted-foreground p-2 rounded-xl bg-card/40 w-fit border border-border/40 animate-pulse">
             <Sparkles className="w-4 h-4 text-purple-600 animate-spin" />
@@ -967,7 +1012,7 @@ export const ChatCopilotView: React.FC<ChatCopilotViewProps> = ({ onBack }) => {
             )}
             title="Enviar mensagem"
           >
-            <Send className="h-4.5 w-4.5 translate-x-[-1px] translate-y-[1px]" />
+            <Send className="h-[18px] w-[18px] translate-x-[-1px] translate-y-[1px]" />
           </Button>
         </div>
       </div>
