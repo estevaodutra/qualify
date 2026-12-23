@@ -5,7 +5,7 @@ type Row = Record<string, any>;
 const state = vi.hoisted(() => ({
   db: {} as Record<string, any[]>,
   handlers: [] as any[],
-  waha: new Map<string, { status: string; config?: any }>(),
+  waha: new Map<string, { status: string; config?: any; me?: any }>(),
   calls: [] as string[],
   deleteFails: false,
   onList: null as null | (() => void),
@@ -62,16 +62,23 @@ async function fakeFetch(input: any, init: any = {}) {
   const [, name, action] = url.pathname.match(/^\/api\/sessions\/([^/]+)\/?(\w*)$/)!;
   const session = state.waha.get(name);
   if (!session) return reply({}, 404);
-  if (method === "DELETE") { if (state.deleteFails) return reply({}, 401); state.waha.delete(name); return reply({}); }
+  if (method === "DELETE") { if (state.deleteFails) return reply({}, 401); 
+    // Como no WAHA real: a sessão ativa grava os arquivos de volta e reaparece vazia, parada.
+    if (session.status === "STOPPED") state.waha.delete(name); else state.waha.set(name, { status: "STOPPED" });
+    return reply({});
+  }
+  if (action === "logout") throw new Error("logout reinicia a sessão: não usar");
   if (action === "start") session.status = "SCAN_QR_CODE";
   return reply({ name, ...session });
 }
 
 let connect: (req: Request) => Promise<Response>;
 let sweep: (supabase: any, wait?: number) => Promise<any>;
+let cleanup: any;
+let onConnection: any;
 let supabase: any;
-const call = (method: string) =>
-  connect(new Request("http://q", { method: "POST", headers: { Authorization: "Bearer t" }, body: JSON.stringify({ instanceId: "i1", method }) }));
+const call = (method: string, renew = false) =>
+  connect(new Request("http://q", { method: "POST", headers: { Authorization: "Bearer t" }, body: JSON.stringify({ instanceId: "i1", method, renew }) }));
 const inst = () => state.db.instances[0];
 
 beforeAll(async () => {
@@ -80,11 +87,16 @@ beforeAll(async () => {
     serve: (h: any) => state.handlers.push(h),
   });
   vi.stubGlobal("fetch", fakeFetch);
+  const realTimeout = setTimeout;
+  vi.stubGlobal("setTimeout", (fn: any, ms?: number) => realTimeout(fn, ms && ms > 20000 ? ms : 0));
   // @ts-ignore função do Deno
   await import("../../supabase/functions/connect-instance/index.ts");
   connect = state.handlers[0];
   // @ts-ignore função do Deno
-  sweep = (await import("../../supabase/functions/_shared/waha-cleanup.ts")).cleanupFailedSessions;
+  cleanup = await import("../../supabase/functions/_shared/waha-cleanup.ts");
+  sweep = cleanup.cleanupFailedSessions;
+  // @ts-ignore função do Deno
+  onConnection = (await import("../../supabase/functions/webhook-inbound/controllers/ConnectionController.ts")).processConnectionEvent;
   supabase = (await import("@supabase/supabase-js")).createClient("http://q", "k");
 });
 
@@ -97,12 +109,12 @@ beforeEach(() => {
 });
 
 describe("conectar", () => {
-  it.each(["FAILED", "STOPPED"])("sessão em %s é apagada e nasce uma nova", async (status) => {
+  it.each(["FAILED", "STOPPED", "SCAN_QR_CODE", "STARTING"])("sessão em %s é apagada e nasce uma nova", async (status) => {
     state.waha.set("antiga", { status });
     expect((await call("qr")).status).toBe(200);
     expect(state.waha.has("antiga")).toBe(false);
     expect([...state.waha.keys()]).toEqual([inst().external_instance_id]);
-    expect(inst().external_instance_id).toMatch(/^qualify_i1_/);
+    expect(inst().external_instance_id).toMatch(/^session_\d+_[0-9a-f]{8}$/);
     expect(state.calls.some((c) => c.endsWith("/restart"))).toBe(false);
   });
 
@@ -110,9 +122,33 @@ describe("conectar", () => {
     inst().external_instance_id = null;
     await call("qr");
     const first = inst().external_instance_id;
-    await call("qr");
+    await call("qr", true);
     expect(inst().external_instance_id).toBe(first);
     expect(state.waha.size).toBe(1);
+  });
+
+  it("abrir a conexão de novo nunca reaproveita a sessão da tentativa anterior", async () => {
+    inst().external_instance_id = null;
+    await call("qr");
+    const first = inst().external_instance_id;
+    await call("qr");
+    expect(inst().external_instance_id).not.toBe(first);
+    expect([...state.waha.keys()]).toEqual([inst().external_instance_id]);
+  });
+
+  it("sessão que já está conectada não é derrubada: o CRM é que é corrigido", async () => {
+    inst().status = "disconnected";
+    state.waha.set("antiga", { status: "WORKING" });
+    expect((await (await call("qr")).json()).connected).toBe(true);
+    expect(inst()).toMatchObject({ status: "connected", external_instance_id: "antiga" });
+  });
+
+  it("via n8n, renovar o QR não deixa a sessão anterior para trás", async () => {
+    inst().transport = "n8n";
+    state.waha.set("antiga", { status: "SCAN_QR_CODE" });
+    await call("qr", true);
+    await vi.waitFor(() => expect(state.waha.has("antiga")).toBe(false));
+    expect(inst().external_instance_id).toBe("session_nova");
   });
 
   it("sem nenhuma sessão para copiar os webhooks, a nova manda os eventos para a Qualify", async () => {
@@ -149,10 +185,11 @@ describe("desconectar", () => {
 });
 
 describe("limpeza de hora em hora", () => {
-  it("apaga só as com falha, com ou sem instância, e desvincula", async () => {
-    for (const [n, status] of [["antiga", "FAILED"], ["orfa", "FAILED"], ["ok", "WORKING"], ["qr", "SCAN_QR_CODE"], ["parada", "STOPPED"]]) state.waha.set(n, { status });
-    expect(await sweep(supabase, 0)).toEqual({ found: 2, deleted: 2, errors: 0, pending: 0 });
-    expect([...state.waha.keys()]).toEqual(["ok", "qr", "parada"]);
+  it("apaga as com falha e as paradas vazias, e desvincula; parada com conta fica", async () => {
+    for (const [n, status] of [["antiga", "FAILED"], ["orfa", "FAILED"], ["ok", "WORKING"], ["qr", "SCAN_QR_CODE"], ["vazia", "STOPPED"]]) state.waha.set(n, { status });
+    state.waha.set("pausada", { status: "STOPPED", me: { id: "5511@c.us" } });
+    expect(await sweep(supabase, 0)).toEqual({ found: 3, deleted: 3, errors: 0, pending: 0 });
+    expect([...state.waha.keys()]).toEqual(["ok", "qr", "pausada"]);
     expect(inst()).toMatchObject({ status: "disconnected", external_instance_id: null });
   });
 
@@ -168,5 +205,36 @@ describe("limpeza de hora em hora", () => {
     state.deleteFails = true;
     expect(await sweep(supabase, 0)).toMatchObject({ deleted: 0, errors: 1 });
     expect(inst().external_instance_id).toBe("antiga");
+  });
+});
+
+describe("desconectado falso", () => {
+  const event = (status: string) => onConnection(supabase, inst(), { eventType: "connection_status" }, {}, { status });
+
+  it("aviso de queda atrasado não derruba uma sessão conectada", async () => {
+    state.waha.set("antiga", { status: "WORKING" });
+    await event("FAILED");
+    expect(inst().status).toBe("connected");
+  });
+
+  it("sessão reiniciando mantém o status", async () => {
+    state.waha.set("antiga", { status: "STARTING" });
+    await event("STOPPED");
+    expect(inst().status).toBe("connected");
+  });
+
+  it("queda de verdade marca como desconectada", async () => {
+    state.waha.set("antiga", { status: "FAILED" });
+    await event("FAILED");
+    expect(inst().status).toBe("disconnected");
+  });
+
+  it("sessão conectada sem vínculo volta para a instância que a usava", async () => {
+    Object.assign(inst(), { status: "disconnected", external_instance_id: null });
+    state.db.instance_connection_logs = [{ instance_id: "i1", external_instance_id: "viva" }];
+    state.waha.set("viva", { status: "WORKING", me: { id: "5511999@c.us" } });
+    state.waha.set("desconhecida", { status: "WORKING", me: { id: "5522@c.us" } });
+    expect(await cleanup.relinkLiveSessions(supabase)).toBe(1);
+    expect(inst()).toMatchObject({ status: "connected", external_instance_id: "viva", phone: "5511999" });
   });
 });

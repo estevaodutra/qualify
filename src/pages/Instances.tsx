@@ -14,6 +14,8 @@ import { MessageSquare, Settings, RefreshCw, CheckCircle, XCircle, Plus, Loader2
 import { supabase } from "@/integrations/supabase/client";
 import { useToast } from "@/hooks/use-toast";
 import { useLanguage } from "@/i18n";
+import { useConnectionWatcher } from "@/hooks/useConnectionWatcher";
+import { ConnectionSuccess } from "@/components/instances/ConnectionSuccess";
 import { useInstances, Instance, InstanceFunction, mapFrontendStatusToDb } from "@/hooks/useInstances";
 import { useWebhookConfigs, getWebhookUrlForCategory } from "@/hooks/useWebhookConfigs";
 import { buildInstancePayload } from "@/lib/webhook-utils";
@@ -273,7 +275,7 @@ export default function Instances({
     function: InstanceFunction;
     phoneNumber: string;
   } | null>(null);
-  const [connectionStep, setConnectionStep] = useState<"select" | "qr" | "phone" | "code">("select");
+  const [connectionStep, setConnectionStep] = useState<"select" | "qr" | "phone" | "code" | "success">("select");
   const [phoneForConnection, setPhoneForConnection] = useState("");
   const [isConnecting, setIsConnecting] = useState(false);
   const [webhookResponse, setWebhookResponse] = useState<{
@@ -291,7 +293,37 @@ export default function Instances({
   const [qrTimeLeft, setQrTimeLeft] = useState(20);
   const [isQrExpired, setIsQrExpired] = useState(false);
 
-  const triggerConnectionWebhook = async (method: "qr" | "phone") => {
+  const connectedHandledRef = useRef(false);
+  /** Mostra "Conectado com sucesso" (uma vez por tentativa); a janela fecha sozinha em seguida. */
+  const showConnected = () => {
+    if (connectedHandledRef.current) return;
+    connectedHandledRef.current = true;
+    setConnectionStep("success");
+    toast({
+      title: "Conectado com sucesso!",
+      description: `A instância ${selectedInstance?.name || ""} foi conectada com sucesso.`,
+    });
+    refetch();
+  };
+
+  useConnectionWatcher(
+    selectedInstance?.id,
+    showConfigDialog && !isConnecting && selectedInstance?.status !== "connected" && (connectionStep === "qr" || connectionStep === "code"),
+    showConnected,
+  );
+
+  useEffect(() => {
+    if (connectionStep !== "success") return;
+    const timer = setTimeout(() => {
+      setShowConfigDialog(false);
+      setConnectionStep("select");
+      setPhoneForConnection("");
+      setWebhookResponse(null);
+    }, 3000);
+    return () => clearTimeout(timer);
+  }, [connectionStep]);
+
+  const triggerConnectionWebhook = async (method: "qr" | "phone", renew = false) => {
     if (!selectedInstance) return;
     // Usar URL dinâmica do webhook
     const webhookUrl = getWebhookUrlForCategory("instance", configs);
@@ -317,7 +349,7 @@ export default function Instances({
       if (!webhookUrl) throw new Error("URL de webhook não configurada para instâncias.");
 
       const { data, error } = await supabase.functions.invoke("connect-instance", {
-        body: { instanceId: selectedInstance.id, method, phone: selectedInstance.phoneNumber }
+        body: { instanceId: selectedInstance.id, method, phone: selectedInstance.phoneNumber, renew }
       });
       if (error) throw error;
 
@@ -393,6 +425,7 @@ export default function Instances({
         });
       }
 
+      if (normalizedData?.connected) showConnected();
       return normalizedData;
     } catch (error) {
       console.error("Error triggering webhook:", error);
@@ -462,14 +495,7 @@ export default function Instances({
             updatedInstance.status === "connected" &&
             selectedInstance.status !== "connected"
           ) {
-            toast({
-              title: "Conectado com sucesso!",
-              description: `A instância ${updatedInstance.name} foi conectada com sucesso.`,
-            });
-            setShowConfigDialog(false);
-            setConnectionStep("select");
-            setPhoneForConnection("");
-            setWebhookResponse(null);
+            showConnected();
           }
 
           // Trigger data refetch to update UI automatically
@@ -607,6 +633,7 @@ export default function Instances({
       id: instance.id,
       updates: { status: "waiting connection" }
     });
+    connectedHandledRef.current = false;
     setSelectedInstance({ ...instance, status: "waitingConnection" });
     setConnectionStep("select");
     setPhoneForConnection("");
@@ -985,15 +1012,15 @@ export default function Instances({
       <Dialog open={showConfigDialog} onOpenChange={handleCloseConnectionDialog}>
         <DialogContent>
           <DialogHeader>
-            {connectionStep !== "select" && selectedInstance?.status !== "connected" && <Button variant="ghost" size="sm" className="absolute left-4 top-4 p-0 h-auto" onClick={() => setConnectionStep("select")}>
+            {connectionStep !== "select" && connectionStep !== "success" && selectedInstance?.status !== "connected" && <Button variant="ghost" size="sm" className="absolute left-4 top-4 p-0 h-auto" onClick={() => setConnectionStep("select")}>
                 <ArrowLeft className="h-4 w-4 mr-1" />
                 {t("common.back")}
               </Button>}
             <DialogTitle>
-              {selectedInstance?.status === "connected" ? `${t("instances.configureInstance")} - ${selectedInstance?.name}` : connectionStep === "select" ? `${t("instances.connectInstance")} - ${selectedInstance?.name}` : connectionStep === "qr" ? t("instances.connectWithQR") : t("instances.connectWithPhone")}
+              {selectedInstance?.status === "connected" ? `${t("instances.configureInstance")} - ${selectedInstance?.name}` : connectionStep === "select" ? `${t("instances.connectInstance")} - ${selectedInstance?.name}` : connectionStep === "success" ? "WhatsApp conectado" : connectionStep === "qr" ? t("instances.connectWithQR") : t("instances.connectWithPhone")}
             </DialogTitle>
             <DialogDescription>
-              {selectedInstance?.status === "connected" ? t("instances.updateConfiguration") : connectionStep === "select" ? t("instances.howToConnect") : connectionStep === "qr" ? t("instances.connectWithQRDesc") : t("instances.connectWithPhoneDesc")}
+              {selectedInstance?.status === "connected" ? t("instances.updateConfiguration") : connectionStep === "select" ? t("instances.howToConnect") : connectionStep === "success" ? "Esta janela fecha sozinha." : connectionStep === "qr" ? t("instances.connectWithQRDesc") : t("instances.connectWithPhoneDesc")}
             </DialogDescription>
           </DialogHeader>
 
@@ -1022,6 +1049,7 @@ export default function Instances({
                 <Button variant="outline" className="w-full justify-start h-auto p-4" disabled={isConnecting} onClick={async () => {
               try {
                 const response = await triggerConnectionWebhook("qr");
+                if (response?.connected) return;
                  if (response?.qrcode_image || response?.value || response?.qrCode || response?.qrCodeUrl || response?.base64 || response?.dataUrl) {
                   setConnectionStep("qr");
                 } else if (response?.code) {
@@ -1061,6 +1089,8 @@ export default function Instances({
                 </Button>
               </div>
             </div>}
+
+          {selectedInstance?.status !== "connected" && connectionStep === "success" && <ConnectionSuccess name={selectedInstance?.name} />}
 
           {/* Connect Mode - Step 2A: QR Code */}
           {selectedInstance?.status !== "connected" && connectionStep === "qr" && <div className="space-y-4 py-4">
@@ -1154,7 +1184,7 @@ export default function Instances({
 
           <DialogFooter>
             <Button variant="outline" onClick={handleCloseConnectionDialog}>
-              {t("common.cancel")}
+              {connectionStep === "success" ? "Fechar" : t("common.cancel")}
             </Button>
             {selectedInstance?.status === "connected" && <Button onClick={handleSaveConfig} disabled={isSaving}>
                 {isSaving ? <>
@@ -1167,7 +1197,7 @@ export default function Instances({
                 variant={isQrExpired ? "default" : "outline"} 
                 onClick={async () => {
                   try {
-                    await triggerConnectionWebhook("qr");
+                    await triggerConnectionWebhook("qr", true);
                   } catch {
                     // Error handled
                   }
@@ -1183,7 +1213,7 @@ export default function Instances({
                 variant={isQrExpired ? "default" : "outline"} 
                 onClick={async () => {
                   try {
-                    await triggerConnectionWebhook("phone");
+                    await triggerConnectionWebhook("phone", true);
                   } catch {
                     // Error handled
                   }

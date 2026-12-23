@@ -1,7 +1,7 @@
 import { SupabaseClient } from "https://esm.sh/@supabase/supabase-js@2";
 import { triggerSystemWebhook } from "../../_shared/system-webhook.ts";
 import { shouldUnlinkSession, statusSource } from "../../_shared/instance-session.ts";
-import { discardInstanceSession } from "../../_shared/waha-cleanup.ts";
+import { confirmDisconnection, discardInstanceSession } from "../../_shared/waha-cleanup.ts";
 import { type EventContext, type ClassificationResult } from "../../_shared/event-classifier.ts";
 
 export async function processConnectionEvent(
@@ -58,6 +58,13 @@ export async function processConnectionEvent(
           statusResolved = true;
         }
       }
+    }
+
+    if (statusResolved && newStatus === "disconnected") {
+      const confirmed = await confirmDisconnection(instance, providerState);
+      if (confirmed.status) newStatus = confirmed.status;
+      else statusResolved = false;
+      providerState = confirmed.state ?? undefined;
     }
 
     if (statusResolved) {

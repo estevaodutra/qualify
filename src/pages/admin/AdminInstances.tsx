@@ -1,4 +1,6 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
+import { useConnectionWatcher } from "@/hooks/useConnectionWatcher";
+import { ConnectionSuccess } from "@/components/instances/ConnectionSuccess";
 import { useAdminInstances, useAdminCompanies, AdminInstance } from "@/hooks/useAdmin";
 import { useWebhookConfigs, getWebhookUrlForCategory } from "@/hooks/useWebhookConfigs";
 import { buildInstancePayload } from "@/lib/webhook-utils";
@@ -137,7 +139,7 @@ export default function AdminInstances() {
   // — Connect dialog —
   const [showConnectDialog, setShowConnectDialog] = useState(false);
   const [connectingInstance, setConnectingInstance] = useState<AdminInstance | null>(null);
-  const [connectionStep, setConnectionStep] = useState<"select" | "qr" | "code">("select");
+  const [connectionStep, setConnectionStep] = useState<"select" | "qr" | "code" | "success">("select");
   const [isConnecting, setIsConnecting] = useState(false);
   const [webhookResponse, setWebhookResponse] = useState<any>(null);
   const [qrTimeLeft, setQrTimeLeft] = useState(20);
@@ -176,11 +178,38 @@ export default function AdminInstances() {
 
   // QR countdown
   useEffect(() => {
-    if (!showConnectDialog || connectionStep === "select" || isQrExpired) return;
+    if (!showConnectDialog || connectionStep === "select" || connectionStep === "success" || isQrExpired) return;
     if (qrTimeLeft <= 0) { setIsQrExpired(true); return; }
     const t = setInterval(() => setQrTimeLeft(n => n - 1), 1000);
     return () => clearInterval(t);
   }, [showConnectDialog, connectionStep, qrTimeLeft, isQrExpired]);
+
+  const connectedHandledRef = useRef(false);
+  /** Mostra "Conectado com sucesso" (uma vez por tentativa); a janela fecha sozinha em seguida. */
+  const showConnected = () => {
+    if (connectedHandledRef.current) return;
+    connectedHandledRef.current = true;
+    setConnectionStep("success");
+    toast({ title: "Conectado com sucesso!", description: `A instância ${connectingInstance?.name || ""} foi conectada com sucesso.` });
+    refetch();
+  };
+
+  useConnectionWatcher(
+    connectingInstance?.id,
+    showConnectDialog && !isConnecting && (connectionStep === "qr" || connectionStep === "code"),
+    showConnected,
+  );
+
+  useEffect(() => {
+    if (connectionStep !== "success") return;
+    const timer = setTimeout(() => {
+      setShowConnectDialog(false);
+      setConnectingInstance(null);
+      setConnectionStep("select");
+      setWebhookResponse(null);
+    }, 3000);
+    return () => clearTimeout(timer);
+  }, [connectionStep]);
 
   // Realtime subscription for instance status updates
   useEffect(() => {
@@ -204,14 +233,7 @@ export default function AdminInstances() {
             updatedInstance.status === "connected" &&
             connectingInstance.status !== "connected"
           ) {
-            toast({
-              title: "Conectado com sucesso!",
-              description: `A instância ${updatedInstance.name} foi conectada com sucesso.`,
-            });
-            setShowConnectDialog(false);
-            setConnectingInstance(null);
-            setConnectionStep("select");
-            setWebhookResponse(null);
+            showConnected();
           }
 
           // Trigger data refetch to update UI automatically
@@ -226,6 +248,7 @@ export default function AdminInstances() {
   }, [connectingInstance, refetch]);
 
   const openConnectDialog = (inst: AdminInstance) => {
+    connectedHandledRef.current = false;
     setConnectingInstance(inst);
     setConnectionStep("select");
     setWebhookResponse(null);
@@ -274,7 +297,7 @@ export default function AdminInstances() {
   };
 
   // Connect
-  const triggerAdminConnect = async (method: "qr" | "phone") => {
+  const triggerAdminConnect = async (method: "qr" | "phone", renew = false) => {
     if (!connectingInstance) return;
     setIsConnecting(true);
     setWebhookResponse(null);
@@ -283,6 +306,7 @@ export default function AdminInstances() {
         body: {
           instanceId: connectingInstance.id,
           method,
+          renew,
           phone: method === "phone" ? connectingInstance.phone.replace(/\D/g, "") : "",
         }
       });
@@ -317,6 +341,7 @@ export default function AdminInstances() {
         toast({ title: "Credenciais salvas" });
         refetch();
       }
+      if (nd?.connected) showConnected();
       return nd;
     } catch (e: any) {
       toast({ title: "Falha ao conectar", description: e.message, variant: "destructive" });
@@ -592,7 +617,7 @@ export default function AdminInstances() {
       <Dialog open={showConnectDialog} onOpenChange={open => { if (!open) { setShowConnectDialog(false); setConnectingInstance(null); } }}>
         <DialogContent className="sm:max-w-md">
           <DialogHeader>
-            {connectionStep !== "select" && (
+            {connectionStep !== "select" && connectionStep !== "success" && (
               <button onClick={() => { setConnectionStep("select"); setWebhookResponse(null); }}
                 className="absolute left-4 top-4 text-muted-foreground hover:text-foreground flex items-center gap-1 text-sm">
                 <ArrowLeft className="h-4 w-4" /> Voltar
@@ -600,17 +625,19 @@ export default function AdminInstances() {
             )}
             <DialogTitle>
               {connectionStep === "select" ? `Conectar — ${connectingInstance?.name}` :
+               connectionStep === "success" ? "WhatsApp conectado" :
                connectionStep === "qr" ? "Conectar com QR Code" : "Conectar com Número"}
             </DialogTitle>
             <DialogDescription>
               {connectionStep === "select" ? "Como deseja conectar esta instância?" :
+               connectionStep === "success" ? "Esta janela fecha sozinha." :
                connectionStep === "qr" ? "Escaneie o código com o WhatsApp" : "Informe o código no WhatsApp"}
             </DialogDescription>
           </DialogHeader>
           {connectionStep === "select" && (
             <div className="space-y-3 py-4">
               <Button variant="outline" className="w-full justify-start h-auto p-4" disabled={isConnecting}
-                onClick={async () => { try { const r = await triggerAdminConnect("qr"); if (r?.qrcode_image || r?.value || r?.qrCode || r?.qrCodeUrl || r?.base64 || r?.dataUrl) setConnectionStep("qr"); else if (r?.code) setConnectionStep("code"); else setConnectionStep("qr"); } catch {} }}>
+                onClick={async () => { try { const r = await triggerAdminConnect("qr"); if (r?.connected) return; if (r?.qrcode_image || r?.value || r?.qrCode || r?.qrCodeUrl || r?.base64 || r?.dataUrl) setConnectionStep("qr"); else if (r?.code) setConnectionStep("code"); else setConnectionStep("qr"); } catch {} }}>
                 {isConnecting ? <Loader2 className="h-5 w-5 mr-3 animate-spin" /> : <QrCode className="h-5 w-5 mr-3" />}
                 <div className="text-left"><p className="font-medium">Conectar com QR Code</p><p className="text-xs text-muted-foreground">Escaneie o código com o WhatsApp</p></div>
               </Button>
@@ -621,6 +648,7 @@ export default function AdminInstances() {
               </Button>
             </div>
           )}
+          {connectionStep === "success" && <ConnectionSuccess name={connectingInstance?.name} />}
           {connectionStep === "qr" && (
             <div className="space-y-4 py-4">
               <div className="flex flex-col items-center justify-center p-6 border rounded-lg bg-muted/30">
@@ -638,7 +666,7 @@ export default function AdminInstances() {
                   {isConnecting ? "Gerando QR Code..." : isQrExpired ? "Clique em 'Gerar Novo QR' para continuar" : "Abra o WhatsApp e escaneie o código"}
                 </p>
               </div>
-              {isQrExpired && <Button className="w-full" onClick={async () => { try { await triggerAdminConnect("qr"); } catch {} }}>Gerar Novo QR Code</Button>}
+              {isQrExpired && <Button className="w-full" onClick={async () => { try { await triggerAdminConnect("qr", true); } catch {} }}>Gerar Novo QR Code</Button>}
             </div>
           )}
           {connectionStep === "code" && (
@@ -658,7 +686,7 @@ export default function AdminInstances() {
                   ) : <p className="text-muted-foreground">Aguardando código...</p>
                 }
               </div>
-              {isQrExpired && <Button className="w-full" onClick={async () => { try { await triggerAdminConnect("phone"); } catch {} }}>Gerar Novo Código</Button>}
+              {isQrExpired && <Button className="w-full" onClick={async () => { try { await triggerAdminConnect("phone", true); } catch {} }}>Gerar Novo Código</Button>}
             </div>
           )}
         </DialogContent>

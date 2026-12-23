@@ -46,9 +46,9 @@ export function directSessionName(instance: { id: string; external_instance_id?:
   return `qualify_${String(instance.id).replace(/-/g, "")}`;
 }
 
-/** Nome único para cada conexão: uma sessão que caiu nunca é reaproveitada (ver _shared/waha-cleanup.ts). */
-export function newSessionName(instanceId: string): string {
-  return `qualify_${String(instanceId).replace(/-/g, "")}_${Date.now().toString(36)}`;
+/** Nome novo a cada conexão, no mesmo padrão do n8n. Nunca derivado da instância (ver _shared/waha-cleanup.ts). */
+export function newSessionName(): string {
+  return `session_${Date.now()}_${crypto.randomUUID().replace(/-/g, "").slice(0, 8)}`;
 }
 
 function baseUrl(): string {
@@ -376,14 +376,27 @@ async function handleRestart(ctx: Ctx, session: string): Promise<Response> {
   return json(await readJson(response) ?? { success: response.ok }, response.status);
 }
 
-/** Sai do WhatsApp e apaga a sessão no WAHA. Sessão que já não existe conta como apagada. */
+const DELETE_ATTEMPTS = 3;
+const DELETE_CHECK_MS = 1000;
+
+/**
+ * Sai do WhatsApp e apaga a sessão no WAHA, conferindo que ela sumiu mesmo.
+ *
+ * O DELETE já desvincula o aparelho e para a sessão. Não chamar /logout antes: ele REINICIA a sessão,
+ * que grava os arquivos de volta enquanto é apagada e reaparece vazia, em STOPPED. Pelo mesmo motivo
+ * uma sessão ativa pode sobrar depois do primeiro DELETE; já parada, o seguinte a remove de vez.
+ */
 async function removeSession(ctx: Ctx, session: string): Promise<{ ok: boolean; status: number }> {
-  const logout = await wahaFetch(ctx, `${sessionPath(session)}/logout`, { method: "POST" });
-  if (!logout.ok && logout.status !== 404) {
-    console.warn(`[waha-direct] Logout da sessão ${session} devolveu HTTP ${logout.status}`);
+  let status = 0;
+  for (let attempt = 0; attempt < DELETE_ATTEMPTS; attempt++) {
+    const removed = await wahaFetch(ctx, sessionPath(session), { method: "DELETE" });
+    status = removed.status;
+    if (!removed.ok && status !== 404) return { ok: false, status };
+    await new Promise((r) => setTimeout(r, DELETE_CHECK_MS));
+    if ((await getSession(ctx, session)).status === 404) return { ok: true, status: 200 };
   }
-  const removed = await wahaFetch(ctx, sessionPath(session), { method: "DELETE" });
-  return { ok: removed.ok || removed.status === 404, status: removed.status };
+  console.warn(`[waha-direct] Sessão ${session} continua no WAHA depois de ${DELETE_ATTEMPTS} exclusões.`);
+  return { ok: false, status: 502 };
 }
 
 /** Desconecta de vez (a Qualify desvincula em seguida). */
@@ -432,11 +445,11 @@ export async function getWahaSessionState(session: string, meta: SessionCallMeta
 }
 
 /** Todas as sessões do WAHA, inclusive as paradas. */
-export async function listWahaSessions(): Promise<Array<{ name: string; state: string }>> {
+export async function listWahaSessions(): Promise<Array<{ name: string; state: string; hasAccount: boolean; phone: string | null }>> {
   const response = await wahaFetch(metaCtx({ action: "instance.cleanup" }), "/api/sessions?all=true");
   const data = await readJson(response);
   if (!response.ok || !Array.isArray(data)) throw new Error(`WAHA não listou as sessões (HTTP ${response.status})`);
-  return data.filter((s: any) => s?.name).map((s: any) => ({ name: String(s.name), state: normalizeState(s.status) }));
+  return data.filter((s: any) => s?.name).map((s: any) => ({ name: String(s.name), state: normalizeState(s.status), hasAccount: !!s.me?.id, phone: phoneFromMe(s.me) }));
 }
 
 export async function callWahaDirect(
