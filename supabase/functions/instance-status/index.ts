@@ -1,6 +1,6 @@
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 import { shouldUnlinkSession, statusFromProviderState, statusSource } from "../_shared/instance-session.ts";
-import { discardInstanceSession } from "../_shared/waha-cleanup.ts";
+import { confirmDisconnection, discardInstanceSession } from "../_shared/waha-cleanup.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -225,6 +225,12 @@ Deno.serve(async (req) => {
 
     const previousStatus = instance.status;
     const instanceId = instance.id;
+    let providerState = body.status;
+    if (resolvedStatus === "disconnected") {
+      const confirmed = await confirmDisconnection(instance, body.status);
+      resolvedStatus = confirmed.status ?? previousStatus;
+      providerState = confirmed.state;
+    }
     
     const updates: Record<string, any> = { status: resolvedStatus, status_source: statusSource("api-instance-status") };
     if (resolvedPhone) {
@@ -233,7 +239,7 @@ Deno.serve(async (req) => {
 
     // Update status in database. Sessão que caiu de verdade é desvinculada: o WAHA apaga a sessão
     // e a reconexão precisa criar uma nova (ver _shared/instance-session.ts).
-    const unlink = resolvedStatus === "disconnected" && shouldUnlinkSession(previousStatus, body.status);
+    const unlink = resolvedStatus === "disconnected" && shouldUnlinkSession(previousStatus, providerState);
     const { error: updateError } = unlink
       ? await discardInstanceSession(supabase, instance, { status_source: updates.status_source })
       : await supabase

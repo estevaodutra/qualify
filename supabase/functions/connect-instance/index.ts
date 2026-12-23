@@ -40,7 +40,8 @@ Deno.serve(async (req) => {
       );
     }
 
-    const { instanceId, method, phone } = await req.json();
+    // renew: "Gerar Novo QR" da mesma tentativa. Sem ele, a conexão começa sempre numa sessão nova.
+    const { instanceId, method, phone, renew } = await req.json();
 
     if (!instanceId || !method) {
       return new Response(
@@ -98,8 +99,8 @@ Deno.serve(async (req) => {
     let resolvedId = instance.external_instance_id || "";
     let resolvedToken = instance.external_instance_token || "";
     if (method !== "disconnect") {
-      // Nunca reconecta numa sessão que caiu: ela é apagada no WAHA e a conexão começa numa nova.
-      const linkedId = await prepareSessionForConnect(adminClient, instance);
+      // Nunca reconecta na sessão anterior: ela é apagada no WAHA e a conexão começa numa nova.
+      const linkedId = await prepareSessionForConnect(adminClient, instance, renew === true);
       if (linkedId !== resolvedId) resolvedToken = "";
       resolvedId = linkedId;
     }
@@ -219,6 +220,11 @@ Deno.serve(async (req) => {
       if (Object.keys(updates).length > 0) {
         const { error: linkErr } = await adminClient.from("instances").update(updates).eq("id", instanceId);
         if (linkErr) console.warn("[connect-instance] Falha ao gravar o vínculo da sessão:", linkErr.message);
+        // O n8n cria outra sessão a cada QR: a anterior é apagada, sem atrasar a entrega do QR.
+        else if (resolvedId && isDirectWahaConfigured() && String(updates.external_instance_id || "").startsWith("session_")) {
+          const removal = deleteWahaSession(resolvedId, { action: "instance.discard", instanceId, userId: instance.user_id });
+          (globalThis as any).EdgeRuntime?.waitUntil?.(removal);
+        }
       }
     } catch (linkErr: any) {
       console.warn("[connect-instance] Falha ao ler o vínculo da sessão:", linkErr?.message || linkErr);

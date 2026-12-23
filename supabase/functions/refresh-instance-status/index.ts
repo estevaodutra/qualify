@@ -1,7 +1,7 @@
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 import { getInstanceStatus, registerProviderWebhooks } from "../_shared/whatsapp-client.ts";
 import { shouldUnlinkSession, statusSource } from "../_shared/instance-session.ts";
-import { discardInstanceSession } from "../_shared/waha-cleanup.ts";
+import { confirmDisconnection, discardInstanceSession, relinkLiveSessions } from "../_shared/waha-cleanup.ts";
 import { triggerSystemWebhook } from "../_shared/system-webhook.ts";
 
 const corsHeaders = {
@@ -22,6 +22,7 @@ Deno.serve(async (req) => {
     const supabase = createClient(supabaseUrl, supabaseServiceKey);
 
     let instanceIdsToRefresh: string[] = [];
+    let relinked = 0;
     if (req.method === "POST") {
       try {
         const body = await req.json();
@@ -30,6 +31,15 @@ Deno.serve(async (req) => {
         }
       } catch (e) {
         console.log("No valid JSON body, assuming cron or full refresh");
+      }
+    }
+
+    // Rodada geral (cron): recupera instâncias marcadas como desconectadas cuja sessão segue conectada.
+    if (instanceIdsToRefresh.length === 0) {
+      try {
+        relinked = await relinkLiveSessions(supabase);
+      } catch (err: any) {
+        console.warn("[status-refresh] Falha ao religar sessões:", err?.message || err);
       }
     }
 
@@ -74,6 +84,11 @@ Deno.serve(async (req) => {
         // (a cada 5 min) consultava o n8n central, que podia não reconhecer a sessão e derrubava
         // a instância mesmo com o WhatsApp conectado.
         const providerStatus = await getInstanceStatus(inst, true);
+        if (providerStatus.status === "disconnected" && inst.status !== "disconnected") {
+          const confirmed = await confirmDisconnection(inst, providerStatus.state);
+          providerStatus.status = confirmed.status;
+          providerStatus.state = confirmed.state;
+        }
         if (providerStatus.status === null) {
           console.log(`[status-refresh] ${inst.name}: resposta sem estado conclusivo (${providerStatus.state || "vazio"}); status mantido.`);
         }
@@ -218,7 +233,7 @@ Deno.serve(async (req) => {
     console.log(`Refresh complete. Updated ${updatedCount} of ${instances.length} instances`);
 
     return new Response(
-      JSON.stringify({ success: true, total: instances.length, updated: updatedCount }),
+      JSON.stringify({ success: true, total: instances.length, updated: updatedCount, relinked }),
       { status: 200, headers: { ...corsHeaders, "Content-Type": "application/json" } }
     );
   } catch (error) {
