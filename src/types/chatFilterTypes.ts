@@ -78,6 +78,9 @@ export interface AdvancedChatFilters {
   // 13.1. Favoritas
   favoritesOnly?: boolean;
 
+  // 13.2. Clientes esperando resposta (quem espera há mais tempo primeiro)
+  waitingOnly?: boolean;
+
   // 14. Pasta de Grupos (Filtro por pasta de grupo)
   groupFolderId?: string | null;
 
@@ -104,6 +107,7 @@ export const DEFAULT_ADVANCED_CHAT_FILTERS: AdvancedChatFilters = {
   archiveMode: "active_only",
   conversationType: "all",
   favoritesOnly: false,
+  waitingOnly: false,
   groupFolderId: null,
   sortBy: "last_message_desc",
   search: "",

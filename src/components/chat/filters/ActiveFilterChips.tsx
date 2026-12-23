@@ -188,13 +188,8 @@ export default function ActiveFilterChips({
     }
 
     // 8. Unread & Archive
-    if (filters.unreadMode === "unread_only") {
-      list.push({
-        id: "unread-only",
-        label: "Somente não lidas",
-        remove: () => onUpdateFilters({ ...filters, unreadMode: "all" })
-      });
-    } else if (filters.unreadMode === "read_only") {
+    // "Não lidas" e "Grupos" já aparecem marcados nos botões rápidos.
+    if (filters.unreadMode === "read_only") {
       list.push({
         id: "read-only",
         label: "Somente lidas",
@@ -210,13 +205,7 @@ export default function ActiveFilterChips({
       });
     }
 
-    if (filters.conversationType === "group") {
-      list.push({
-        id: "type-group",
-        label: "Tipo: Grupos",
-        remove: () => onUpdateFilters({ ...filters, conversationType: "all" })
-      });
-    } else if (filters.conversationType === "individual") {
+    if (filters.conversationType === "individual") {
       list.push({
         id: "type-individual",
         label: "Tipo: Leads",

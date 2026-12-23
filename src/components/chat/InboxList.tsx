@@ -1,33 +1,50 @@
-import { useState, useMemo, useEffect, useRef } from "react";
+import { Fragment, useState, useMemo, useEffect, useRef } from "react";
 import {
   Search,
   Filter,
   MessageSquare,
   Clock,
-  User,
-  HelpCircle,
   Loader2,
   Settings,
-  Info,
+  CheckCircle2,
   CheckSquare,
   Zap,
   Pin,
+  PinOff,
   Archive,
-  Users,
-  Folder,
   Sparkles,
-  ChevronRight,
   ChevronDown,
   Star,
   MoreVertical,
+  MessageSquarePlus,
+  Trash2,
+  UserRound,
 } from "lucide-react";
 import QuickRepliesManagerModal from "@/components/chat/quick-replies/QuickRepliesManagerModal";
 import { Input } from "@/components/ui/input";
-import { Badge } from "@/components/ui/badge";
+
 import { Checkbox } from "@/components/ui/checkbox";
 import { ChatConversation, ChatFilters } from "@/hooks/useChat";
 import { useAuth } from "@/contexts/AuthContext";
 import { cn } from "@/lib/utils";
+import {
+  applyPill,
+  formatContactName,
+  formatListTime,
+  formatPhone,
+  formatPreview,
+  formatWait,
+  getActivePill,
+  InboxPill,
+  isGroupConversation,
+  normalizePhoneInput,
+} from "@/lib/chat/chatHelpers";
+import {
+  clearCopilotSession,
+  COPILOT_CONVERSATION_ID,
+  setCopilotPinned,
+  useCopilotSession,
+} from "@/lib/chat/copilotSession";
 
 import { AdvancedChatFilters, getActiveCategoryCount } from "@/types/chatFilterTypes";
 import ChatFilterDrawer from "./filters/ChatFilterDrawer";
@@ -35,6 +52,7 @@ import ActiveFilterChips from "./filters/ActiveFilterChips";
 import ConversationActionsMenu from "./actions/ConversationActionsMenu";
 import BatchWorkflowDispatchDialog from "./batch/BatchWorkflowDispatchDialog";
 import { Button } from "@/components/ui/button";
+import { useCompany } from "@/contexts/CompanyContext";
 import { useGroupFolders } from "@/hooks/useGroupFolders";
 import {
   DropdownMenu,
@@ -42,6 +60,28 @@ import {
   DropdownMenuItem,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
+
+// Aparece ao passar o mouse; em tela de toque fica sempre visível, senão não há como abrir.
+const ROW_MENU_CLASS =
+  "h-6 w-6 rounded-full text-muted-foreground hover:text-foreground hover:bg-muted transition-opacity md:opacity-0 group-hover:opacity-100 focus-visible:opacity-100 data-[state=open]:opacity-100";
+const MENU_ITEM_CLASS = "text-xs font-medium py-2 rounded-lg cursor-pointer flex items-center gap-2";
+
+const pillClass = (active: boolean) =>
+  cn(
+    "flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium transition-colors",
+    active ? "bg-primary text-primary-foreground" : "bg-muted/60 text-muted-foreground hover:bg-muted hover:text-foreground"
+  );
+
+const EMPTY_TEXT: Record<InboxPill | "search" | "archived", string> = {
+  all: "Nenhuma conversa por aqui.",
+  unread: "Tudo lido por aqui.",
+  waiting: "Nenhum cliente esperando resposta.",
+  favorites: "Nenhuma favorita. Marque pelo menu de três pontos da conversa.",
+  groups: "Nenhum grupo encontrado.",
+  resolved: "Nenhuma conversa resolvida.",
+  archived: "Nenhuma conversa arquivada.",
+  search: "Nada encontrado para essa busca.",
+};
 
 interface InboxListProps {
   conversations: ChatConversation[];
@@ -55,6 +95,11 @@ interface InboxListProps {
   hasNextPage: boolean;
   isFetchingNextPage: boolean;
   archivedCount?: number;
+  /** Total de não lidas da empresa inteira, não só das carregadas. */
+  unreadTotal?: number;
+  /** Buscando uma lista nova; a anterior continua na tela. */
+  isRefreshing?: boolean;
+  onNewConversation: (phone?: string) => void;
 }
 
 // Generate pastel monogram initials and color
@@ -90,27 +135,6 @@ function getAvatarInfo(name: string, isGroup: boolean) {
   return { initials, colorClass };
 }
 
-// Format message preview timestamp
-function formatMessageTime(dateStr?: string | null): string {
-  if (!dateStr) return "";
-  try {
-    const d = new Date(dateStr);
-    if (isNaN(d.getTime())) return "";
-    const now = new Date();
-    const isToday =
-      d.getDate() === now.getDate() &&
-      d.getMonth() === now.getMonth() &&
-      d.getFullYear() === now.getFullYear();
-
-    if (isToday) {
-      return d.toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" });
-    }
-    return d.toLocaleDateString("pt-BR", { day: "2-digit", month: "2-digit" });
-  } catch {
-    return "";
-  }
-}
-
 export default function InboxList({
   conversations,
   selectedId,
@@ -123,24 +147,23 @@ export default function InboxList({
   hasNextPage,
   isFetchingNextPage,
   archivedCount = 0,
+  unreadTotal = 0,
+  isRefreshing = false,
+  onNewConversation,
 }: InboxListProps) {
   const { user } = useAuth();
+  const { activeCompanyId } = useCompany();
+  const copilot = useCopilotSession(activeCompanyId, user?.id);
 
   // Search & Filter State
   const [localSearch, setLocalSearch] = useState((filters as AdvancedChatFilters).search || "");
-  const [sortBy, setSortBy] = useState<"recent" | "waiting">("recent");
+
   const [isManagerOpen, setIsManagerOpen] = useState(false);
   const [isFilterDrawerOpen, setIsFilterDrawerOpen] = useState(false);
   const { folders: groupFolders = [] } = useGroupFolders();
 
-  // Active top quick pill: "all" | "unread" | "favorites" | "groups"
-  const [activePill, setActivePill] = useState<"all" | "unread" | "favorites" | "groups">(() => {
-    const adv = filters as AdvancedChatFilters;
-    if (adv.favoritesOnly) return "favorites";
-    if (adv.unreadMode === "unread_only") return "unread";
-    if (adv.conversationType === "group") return "groups";
-    return "all";
-  });
+  // O botão marcado vem dos filtros: antes tinha estado próprio e ficava diferente do painel de filtros.
+  const activePill = getActivePill(filters as AdvancedChatFilters);
 
   // Bulk Selection State
   const [isSelectionMode, setIsSelectionMode] = useState(false);
@@ -180,20 +203,6 @@ export default function InboxList({
     return () => observerRef.current?.disconnect();
   }, [hasNextPage, isFetchingNextPage, fetchNextPage]);
 
-  // Format wait time safely
-  const getWaitTime = (waitingSince: string | null) => {
-    if (!waitingSince) return null;
-    const now = new Date();
-    const wait = new Date(waitingSince);
-    const diffMs = now.getTime() - wait.getTime();
-    const diffMins = Math.floor(diffMs / 60000);
-
-    if (diffMins < 1) return "Agora";
-    if (diffMins < 60) return `${diffMins}min`;
-    const diffHours = Math.floor(diffMins / 60);
-    if (diffHours < 24) return `${diffHours}h`;
-    return `${Math.floor(diffHours / 24)}d`;
-  };
 
   // Group conversations by lead_id so each lead appears ONLY ONCE in the Inbox list.
   const sortedConversations = useMemo(() => {
@@ -241,15 +250,22 @@ export default function InboxList({
       };
     });
 
+    const time = (value?: string | null) => (value ? new Date(value).getTime() : 0);
+    const name = (c: ChatConversation) => c.lead?.name || c.contact_name || c.contact_phone || "";
+    const { waitingOnly, sortBy } = filters as AdvancedChatFilters;
+
     return list.sort((a, b) => {
-      if (sortBy === "waiting") {
-        if (!a.waiting_since) return 1;
-        if (!b.waiting_since) return -1;
-        return new Date(a.waiting_since).getTime() - new Date(b.waiting_since).getTime();
+      if (waitingOnly) return time(a.waiting_since) - time(b.waiting_since);
+      switch (sortBy) {
+        case "last_message_asc": return time(a.last_message_at) - time(b.last_message_at);
+        case "created_desc": return time(b.created_at) - time(a.created_at);
+        case "created_asc": return time(a.created_at) - time(b.created_at);
+        case "name_asc": return name(a).localeCompare(name(b), "pt-BR");
+        case "name_desc": return name(b).localeCompare(name(a), "pt-BR");
+        default: return time(b.last_message_at) - time(a.last_message_at);
       }
-      return new Date(b.last_message_at).getTime() - new Date(a.last_message_at).getTime();
     });
-  }, [conversations, sortBy]);
+  }, [conversations, filters]);
 
   // Bulk Selection Helpers & Memos
   const toggleSelectConversation = (id: string) => {
@@ -278,49 +294,8 @@ export default function InboxList({
     return sortedConversations.filter((c) => selectedConvIds.has(c.id));
   }, [sortedConversations, selectedConvIds]);
 
-  // Compute counts for pill badges:
-  // unread count (conversations with unread > 0)
-  // groups count (conversations that are groups)
-  const { totalGroupsCount, totalUnreadConvsCount } = useMemo(() => {
-    let groups = 0;
-    let unread = 0;
-    sortedConversations.forEach((conv) => {
-      const p = conv.lead?.phone || conv.contact_phone || "";
-      const c = (conv.lead?.custom_fields as Record<string, any>) || {};
-      const isGrp = p.length > 15 || p.includes("@g.us") || p.includes("-group") || c.is_group === true;
-      if (isGrp) groups++;
-      if (conv.unread_count > 0) unread++;
-    });
-    return { totalGroupsCount: groups, totalUnreadConvsCount: unread };
-  }, [sortedConversations]);
-
-  // Handle Quick Pill Selection (Tudo | Não lidas | Favoritas | Grupos)
-  const handlePillSelect = (pill: "all" | "unread" | "favorites" | "groups") => {
-    setActivePill(pill);
-    const adv = { ...(filters as AdvancedChatFilters) };
-
-    if (pill === "all") {
-      adv.conversationType = "all";
-      adv.unreadMode = "all";
-      adv.favoritesOnly = false;
-      adv.groupFolderId = null;
-    } else if (pill === "unread") {
-      adv.conversationType = "all";
-      adv.unreadMode = "unread_only";
-      adv.favoritesOnly = false;
-      adv.groupFolderId = null;
-    } else if (pill === "favorites") {
-      adv.conversationType = "all";
-      adv.unreadMode = "all";
-      adv.favoritesOnly = true;
-      adv.groupFolderId = null;
-    } else if (pill === "groups") {
-      adv.conversationType = "group";
-      adv.unreadMode = "all";
-      adv.favoritesOnly = false;
-    }
-
-    setFilters(adv);
+  const handlePillSelect = (pill: InboxPill) => {
+    setFilters({ ...applyPill(filters as AdvancedChatFilters, pill), search: localSearch });
   };
 
   // Separate pinned conversations vs normal conversations
@@ -338,20 +313,85 @@ export default function InboxList({
 
   const isArchivedActive = (filters as AdvancedChatFilters).archiveMode === "archived_only";
 
+  // Copiloto: conversa comum. Entra na lista quando tem conversa nas últimas 24h ou quando foi fixado.
+  const isDefaultView = activePill === "all" && activeCategoryCount === 0 && !localSearch.trim() && !isSelectionMode;
+  const copilotLast = copilot.session?.messages[copilot.session.messages.length - 1];
+  const showCopilot = isDefaultView && (copilot.pinned || !!copilotLast);
+  const copilotIndex = normalConversations.findIndex(
+    (c) => new Date(c.last_message_at).getTime() < (copilot.session?.updatedAt || 0),
+  );
+
+  const renderCopilotItem = () => {
+    if (!activeCompanyId || !user) return null;
+    return (
+      <div
+        key={COPILOT_CONVERSATION_ID}
+        onClick={() => onSelect(COPILOT_CONVERSATION_ID)}
+        className={cn(
+          "px-3.5 py-2.5 flex items-center gap-3 cursor-pointer select-none group border-b border-border/30 border-l-[3px]",
+          selectedId === COPILOT_CONVERSATION_ID ? "bg-primary/10 border-l-primary" : "border-l-transparent hover:bg-muted/40"
+        )}
+      >
+        <div className="h-10 w-10 shrink-0 rounded-full bg-purple-600 text-white flex items-center justify-center">
+          <Sparkles className="h-[18px] w-[18px]" />
+        </div>
+        <div className="min-w-0 flex-1 space-y-0.5">
+          <div className="flex items-center justify-between gap-2">
+            <span className="truncate text-[13px] font-semibold text-foreground">Copiloto IA</span>
+            <div className="flex shrink-0 items-center gap-1">
+              {copilot.session && (
+                <span className="text-[11px] text-muted-foreground">
+                  {formatListTime(new Date(copilot.session.updatedAt).toISOString())}
+                </span>
+              )}
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild onClick={(e) => e.stopPropagation()}>
+                  <Button variant="ghost" size="icon" aria-label="Opções do Copiloto" className={ROW_MENU_CLASS}>
+                    <MoreVertical className="h-4 w-4" />
+                  </Button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="end" className="w-48 rounded-xl p-1 z-[10000]" onClick={(e) => e.stopPropagation()}>
+                  <DropdownMenuItem className={MENU_ITEM_CLASS} onClick={() => setCopilotPinned(activeCompanyId, user.id, !copilot.pinned)}>
+                    {copilot.pinned ? <PinOff className="h-4 w-4" /> : <Pin className="h-4 w-4" />}
+                    {copilot.pinned ? "Desafixar" : "Fixar"}
+                  </DropdownMenuItem>
+                  {copilot.session && (
+                    <DropdownMenuItem className={MENU_ITEM_CLASS} onClick={() => clearCopilotSession(activeCompanyId, user.id)}>
+                      <Trash2 className="h-4 w-4" />
+                      Limpar conversa
+                    </DropdownMenuItem>
+                  )}
+                </DropdownMenuContent>
+              </DropdownMenu>
+            </div>
+          </div>
+          <div className="flex items-center justify-between gap-2">
+            <p className="truncate text-xs text-muted-foreground">
+              {copilotLast ? String(copilotLast.text || "").replace(/[*_#`>]/g, "") : "Pergunte algo ao assistente"}
+            </p>
+            {copilot.pinned && <Pin className="h-3 w-3 shrink-0 text-muted-foreground" />}
+          </div>
+        </div>
+      </div>
+    );
+  };
+
   // Render a single conversation row card
   const renderConversationItem = (conv: typeof sortedConversations[0]) => {
     const isSelected = !isSelectionMode && (conv.id === selectedId || (conv.allLeadConversations && conv.allLeadConversations.some((c: any) => c.id === selectedId)));
     const isChecked = selectedConvIds.has(conv.id);
-    const waitTime = getWaitTime(conv.waiting_since);
-
     const phone = conv.lead?.phone || conv.contact_phone || "";
     const customF = (conv.lead?.custom_fields as Record<string, any>) || {};
-    const isGrp = phone.length > 15 || phone.includes("@g.us") || phone.includes("-group") || customF.is_group === true;
+    const isGrp = isGroupConversation(conv);
+    const waitTime = isGrp ? null : formatWait(conv.waiting_since);
+    const isConnected = conv.instance?.status === "connected";
+    const operatorName = conv.operator_id ? operators.find((o) => o.id === conv.operator_id)?.name : null;
 
-    const displayName =
+    const displayName = formatContactName(
       conv.lead?.name?.trim() ||
       (conv.contact_name && conv.contact_name !== "Grupo" ? conv.contact_name.trim() : null) ||
-      (isGrp ? "Grupo WhatsApp" : phone || "Contato Sem Nome");
+      (isGrp ? "Grupo WhatsApp" : phone || "Contato sem nome")
+    );
 
     const avatarUrl =
       (conv as any).group_photo_url ||
@@ -361,10 +401,6 @@ export default function InboxList({
       null;
 
     const { initials, colorClass } = getAvatarInfo(displayName, isGrp);
-    const messageTime = formatMessageTime(conv.last_message_at);
-
-    // Green badge for unread in groups or normal purple
-    const isGreenBadge = isGrp && conv.unread_count > 0;
 
     return (
       <div
@@ -377,10 +413,10 @@ export default function InboxList({
           }
         }}
         className={cn(
-          "px-3.5 py-3 flex items-center gap-3 cursor-pointer select-none transition-all duration-150 group relative border-b border-border/30",
-          isSelected ? "bg-primary/10 border-l-[3px] border-l-primary" : "hover:bg-muted/40 bg-transparent",
-          isSelectionMode && isChecked ? "bg-primary/10 border-l-[3px] border-l-primary font-medium" : "",
-          conv.unread_count > 0 && !isSelected && "bg-primary/[0.02]"
+          "px-3.5 py-2.5 flex items-center gap-3 cursor-pointer select-none group border-b border-border/30 border-l-[3px]",
+          isSelected || (isSelectionMode && isChecked)
+            ? "bg-primary/10 border-l-primary"
+            : "border-l-transparent hover:bg-muted/40"
         )}
       >
         {/* Selection Checkbox */}
@@ -406,108 +442,92 @@ export default function InboxList({
             <img
               src={avatarUrl}
               alt={displayName}
-              className={cn(
-                "h-11 w-11 object-cover shadow-2xs border border-border/40",
-                isGrp ? "rounded-full" : "rounded-2xl"
-              )}
+              className="h-10 w-10 rounded-full object-cover border border-border/40"
             />
           ) : (
             <div
               className={cn(
-                "h-11 w-11 flex items-center justify-center font-bold text-sm tracking-tight shadow-2xs select-none",
-                isGrp ? "rounded-full" : "rounded-2xl",
+                "h-10 w-10 rounded-full flex items-center justify-center font-bold text-[13px]",
                 colorClass
               )}
             >
-              {initials}
+              {/^\+?\d/.test(displayName) ? <UserRound className="h-[18px] w-[18px]" /> : initials}
             </div>
           )}
         </div>
 
-        {/* Info Column */}
-        <div className="flex-1 min-w-0 flex flex-col justify-center gap-1">
-          {/* Line 1: Contact/Group Name + Timestamp or Wait Badge */}
-          <div className="flex items-center justify-between gap-1.5">
-            <span className="font-bold text-xs text-foreground truncate">
+        <div className="flex-1 min-w-0 space-y-0.5">
+          {/* Nome e horário da última mensagem */}
+          <div className="flex items-center justify-between gap-2">
+            <span className={cn("truncate text-[13px] text-foreground", conv.unread_count > 0 ? "font-bold" : "font-semibold")}>
               {displayName}
             </span>
-
-            <div className="shrink-0 flex items-center gap-1.5">
-              {waitTime ? (
-                <span className="text-[10px] font-semibold text-rose-500 bg-rose-500/10 dark:bg-rose-500/15 px-2 py-0.5 rounded-full flex items-center gap-0.5">
-                  <Clock className="h-2.5 w-2.5 text-rose-500" />
-                  <span>{waitTime}</span>
-                </span>
-              ) : (
-                <span className="text-[11px] text-muted-foreground font-medium">
-                  {messageTime}
-                </span>
-              )}
-
-              {/* Hover 3-dots actions menu button */}
+            <div className="shrink-0 flex items-center gap-1">
+              <span className={cn("text-[11px]", conv.unread_count > 0 ? "font-semibold text-primary" : "text-muted-foreground")}>
+                {formatListTime(conv.last_message_at)}
+              </span>
               {!isSelectionMode && (
-                <div
-                  className="opacity-0 group-hover:opacity-100 transition-opacity ml-0.5"
-                  onClick={(e) => e.stopPropagation()}
-                >
-                  <ConversationActionsMenu
-                    conversation={conv}
-                    className="h-6 w-6 text-muted-foreground hover:text-foreground hover:bg-muted rounded-full"
-                  />
+                <div onClick={(e) => e.stopPropagation()}>
+                  <ConversationActionsMenu conversation={conv} className={ROW_MENU_CLASS} />
                 </div>
               )}
             </div>
           </div>
 
-          {/* Line 2: WhatsApp Instance / Sender Tag */}
-          <div className="flex items-center gap-1 text-[11px] text-muted-foreground truncate">
-            {conv.instance?.name && (
-              <>
-                <span className="h-1.5 w-1.5 rounded-full bg-emerald-500 shrink-0" />
-                <span className="truncate max-w-[200px]">{conv.instance.name}</span>
-              </>
-            )}
-          </div>
-
-          {/* Line 3: Last Message Preview */}
-          <p className="text-[11.5px] text-muted-foreground/90 truncate leading-snug">
-            {conv.last_message_preview || "Nenhuma mensagem recente"}
-          </p>
-
-          {/* Line 4: Status Badges (Pendente / Aberto) + Unread Counter / Pin Icon */}
-          <div className="flex items-center justify-between pt-0.5">
-            <div className="flex items-center gap-1.5">
-              <span className="text-[10px] text-muted-foreground/80 flex items-center gap-0.5 bg-muted/50 px-1.5 py-0.5 rounded-md font-medium">
-                <Clock className="h-2.5 w-2.5" />
-                <span>Pendente</span>
-              </span>
-
-              <span className="text-[10px] px-1.5 py-0.5 rounded-md font-semibold text-blue-600 bg-blue-500/10 border border-blue-500/20 uppercase tracking-tight">
-                Aberto
-              </span>
-            </div>
-
-            <div className="flex items-center gap-1.5 shrink-0">
-              {conv.is_pinned && (
-                <Pin className="h-3.5 w-3.5 text-primary fill-primary shrink-0" />
-              )}
-
+          {/* Última mensagem e não lidas */}
+          <div className="flex items-center justify-between gap-2">
+            <p className={cn("truncate text-xs", conv.unread_count > 0 ? "text-foreground" : "text-muted-foreground")}>
+              {formatPreview(conv.last_message_preview)}
+            </p>
+            <div className="flex shrink-0 items-center gap-1.5">
+              {conv.is_favorite && <Star aria-label="Favorita" className="h-3 w-3 fill-amber-400 text-amber-400" />}
+              {conv.is_pinned && <Pin aria-label="Fixada" className="h-3 w-3 text-muted-foreground" />}
               {conv.unread_count > 0 && (
-                <span
-                  className={cn(
-                    "min-w-4 h-4 px-1 rounded-full text-[10px] font-bold text-white flex items-center justify-center shadow-xs",
-                    isGreenBadge ? "bg-emerald-600" : "bg-primary"
-                  )}
-                >
-                  {conv.unread_count}
+                <span className="flex h-[18px] min-w-[18px] items-center justify-center rounded-full bg-primary px-1 text-[11px] font-bold text-primary-foreground">
+                  {conv.unread_count > 99 ? "99+" : conv.unread_count}
                 </span>
               )}
             </div>
+          </div>
+
+          {/* Conexão, atendente e o que pede atenção */}
+          <div className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
+            {conv.instance?.name && (
+              <span
+                className="flex min-w-0 items-center gap-1"
+                title={isConnected ? `${conv.instance.name}: conectada` : `${conv.instance.name}: desconectada`}
+              >
+                <span className={cn("h-1.5 w-1.5 shrink-0 rounded-full", isConnected ? "bg-emerald-500" : "bg-rose-500")} />
+                <span className="truncate">{conv.instance.name}</span>
+              </span>
+            )}
+            {operatorName && (
+              <span className="flex min-w-0 items-center gap-0.5" title={`Atendente: ${operatorName}`}>
+                <UserRound className="h-3 w-3 shrink-0" />
+                <span className="truncate">{operatorName.split(/[\s@]/)[0]}</span>
+              </span>
+            )}
+            <span className="flex-1" />
+            {conv.status === "resolved" && (
+              <span className="flex shrink-0 items-center gap-0.5 text-emerald-700 dark:text-emerald-400">
+                <CheckCircle2 className="h-3 w-3" /> Resolvida
+              </span>
+            )}
+            {waitTime && conv.status !== "resolved" && (
+              <span
+                className="flex shrink-0 items-center gap-0.5 font-medium text-rose-600 dark:text-rose-400"
+                title="Tempo que o cliente espera resposta"
+              >
+                <Clock className="h-3 w-3" /> {waitTime}
+              </span>
+            )}
           </div>
         </div>
       </div>
     );
   };
+
+  const searchedPhone = normalizePhoneInput(localSearch);
 
   return (
     <div className="w-full h-full flex flex-col overflow-hidden bg-card/20 border-r border-border/40 select-none">
@@ -515,11 +535,20 @@ export default function InboxList({
       <div className="p-4 pb-3 border-b border-border/30 space-y-3 shrink-0 bg-background/50 backdrop-blur-xs">
         {/* Title Row: Caixa de Entrada + Top Actions */}
         <div className="flex items-center justify-between">
-          <h2 className="text-xl font-extrabold tracking-tight text-primary">
-            Caixa de Entrada
-          </h2>
+          <h2 className="text-lg font-bold tracking-tight text-foreground">Conversas</h2>
 
           <div className="flex items-center gap-1">
+            <Button
+              variant="ghost"
+              size="icon"
+              onClick={() => onNewConversation()}
+              className="h-8 w-8 rounded-lg text-primary hover:bg-primary/10"
+              aria-label="Nova conversa"
+              title="Nova conversa"
+            >
+              <MessageSquarePlus className="h-4 w-4" />
+            </Button>
+
             {/* Filter Drawer Toggle */}
             <Button
               variant="ghost"
@@ -534,22 +563,6 @@ export default function InboxList({
               <Filter className="h-4 w-4" />
             </Button>
 
-            {/* Selection Mode Toggle (Raio / Ações em massa) */}
-            <Button
-              variant="ghost"
-              size="icon"
-              onClick={() => {
-                if (isSelectionMode) handleCancelSelection();
-                else setIsSelectionMode(true);
-              }}
-              className={cn(
-                "h-8 w-8 rounded-lg text-muted-foreground hover:text-foreground transition-colors cursor-pointer",
-                isSelectionMode && "text-primary bg-primary/10"
-              )}
-              title="Ação em massa / Disparos"
-            >
-              <Zap className="h-4 w-4" />
-            </Button>
 
             {/* Options Menu (Settings / Quick Replies) */}
             <DropdownMenu>
@@ -557,18 +570,23 @@ export default function InboxList({
                 <Button
                   variant="ghost"
                   size="icon"
+                  aria-label="Mais opções"
                   className="h-8 w-8 rounded-lg text-muted-foreground hover:text-foreground transition-colors cursor-pointer"
                 >
                   <MoreVertical className="h-4 w-4" />
                 </Button>
               </DropdownMenuTrigger>
-              <DropdownMenuContent align="end" className="w-48 rounded-xl p-1 z-[10000]">
+              <DropdownMenuContent align="end" className="w-60 rounded-xl p-1 z-[10000]">
                 <DropdownMenuItem
-                  onClick={() => setIsManagerOpen(true)}
-                  className="text-xs font-semibold py-2 rounded-lg cursor-pointer flex items-center gap-2"
+                  onClick={() => (isSelectionMode ? handleCancelSelection() : setIsSelectionMode(true))}
+                  className={MENU_ITEM_CLASS}
                 >
-                  <Settings className="h-3.5 w-3.5 text-muted-foreground" />
-                  <span>Respostas Rápidas</span>
+                  <CheckSquare className="h-4 w-4 text-muted-foreground" />
+                  <span>{isSelectionMode ? "Cancelar seleção" : "Selecionar e disparar fluxo"}</span>
+                </DropdownMenuItem>
+                <DropdownMenuItem onClick={() => setIsManagerOpen(true)} className={MENU_ITEM_CLASS}>
+                  <Settings className="h-4 w-4 text-muted-foreground" />
+                  <span>Gerenciar respostas rápidas</span>
                 </DropdownMenuItem>
               </DropdownMenuContent>
             </DropdownMenu>
@@ -579,68 +597,36 @@ export default function InboxList({
         <div className="relative">
           <Search className="absolute left-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground/70" />
           <Input
-            placeholder="Pesquisar ou começar uma nova conversa"
+            placeholder="Buscar nome, telefone, mensagem"
+            aria-label="Buscar conversas"
             value={localSearch}
             onChange={(e) => setLocalSearch(e.target.value)}
-            className="pl-9.5 pr-3 h-10 text-xs rounded-xl border-border/50 bg-muted/40 hover:bg-muted/60 focus:bg-background transition-colors duration-200"
+            className="pl-10 pr-9 h-9 text-[13px] rounded-xl border-border/50 bg-muted/40 focus:bg-background"
           />
+          {isRefreshing && (
+            <Loader2 className="absolute right-3 top-1/2 h-4 w-4 -translate-y-1/2 animate-spin text-primary" />
+          )}
         </div>
 
         {/* Quick Filter Pills Row: Tudo | Não lidas | Favoritas | Grupos */}
-        <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pt-0.5">
-          {/* Tudo */}
-          <button
-            type="button"
-            onClick={() => handlePillSelect("all")}
-            className={cn(
-              "px-3.5 py-1.5 rounded-full text-xs font-bold transition-all shrink-0 cursor-pointer shadow-2xs",
-              activePill === "all"
-                ? "bg-primary text-primary-foreground"
-                : "bg-muted/60 text-muted-foreground hover:text-foreground hover:bg-muted"
-            )}
-          >
+        <div className="flex flex-wrap items-center gap-1.5">
+          <button type="button" onClick={() => handlePillSelect("all")} className={pillClass(activePill === "all")}>
             Tudo
           </button>
-
-          {/* Não lidas */}
-          <button
-            type="button"
-            onClick={() => handlePillSelect("unread")}
-            className={cn(
-              "px-3 py-1.5 rounded-full text-xs font-bold transition-all shrink-0 cursor-pointer flex items-center gap-1.5 shadow-2xs",
-              activePill === "unread"
-                ? "bg-primary text-primary-foreground"
-                : "bg-muted/60 text-muted-foreground hover:text-foreground hover:bg-muted"
-            )}
-          >
-            <span>Não lidas</span>
-            {totalUnreadConvsCount > 0 && (
-              <span
-                className={cn(
-                  "text-[10px] px-1.5 py-0 rounded-full font-extrabold",
-                  activePill === "unread"
-                    ? "bg-primary-foreground/20 text-primary-foreground"
-                    : "bg-purple-500/20 text-purple-600"
-                )}
-              >
-                {totalUnreadConvsCount}
-              </span>
-            )}
+          <button type="button" onClick={() => handlePillSelect("unread")} className={pillClass(activePill === "unread")}>
+            Não lidas
+            {unreadTotal > 0 && <span className="font-bold">{unreadTotal > 999 ? "999+" : unreadTotal}</span>}
           </button>
-
-          {/* Favoritas */}
           <button
             type="button"
-            onClick={() => handlePillSelect("favorites")}
-            className={cn(
-              "px-3.5 py-1.5 rounded-full text-xs font-bold transition-all shrink-0 cursor-pointer shadow-2xs flex items-center gap-1",
-              activePill === "favorites"
-                ? "bg-primary text-primary-foreground"
-                : "bg-muted/60 text-muted-foreground hover:text-foreground hover:bg-muted"
-            )}
+            onClick={() => handlePillSelect("waiting")}
+            title="Clientes esperando resposta, quem espera há mais tempo primeiro"
+            className={pillClass(activePill === "waiting")}
           >
-            <Star className={cn("h-3 w-3", activePill === "favorites" && "fill-current")} />
-            <span>Favoritas</span>
+            Aguardando
+          </button>
+          <button type="button" onClick={() => handlePillSelect("favorites")} className={pillClass(activePill === "favorites")}>
+            Favoritas
           </button>
 
           {/* Grupos */}
@@ -649,51 +635,29 @@ export default function InboxList({
               <button
                 type="button"
                 onClick={() => handlePillSelect("groups")}
-                className={cn(
-                  "px-3 py-1.5 rounded-l-full text-xs font-bold transition-all shrink-0 cursor-pointer flex items-center gap-1.5 shadow-2xs",
-                  activePill === "groups"
-                    ? "bg-primary text-primary-foreground"
-                    : "bg-muted/60 text-muted-foreground hover:text-foreground hover:bg-muted"
-                )}
+                className={cn(pillClass(activePill === "groups"), groupFolders.length > 0 && "rounded-r-none pr-1.5")}
               >
-                <span>Grupos</span>
-                {totalGroupsCount > 0 && (
-                  <span
-                    className={cn(
-                      "text-[10px] px-1.5 py-0 rounded-full font-extrabold",
-                      activePill === "groups"
-                        ? "bg-primary-foreground/20 text-primary-foreground"
-                        : "bg-purple-500/20 text-purple-600"
-                    )}
-                  >
-                    {totalGroupsCount}
-                  </span>
-                )}
+                Grupos
               </button>
 
-              <DropdownMenuTrigger asChild>
-                <button
-                  type="button"
-                  className={cn(
-                    "px-1.5 py-1.5 rounded-r-full text-xs transition-all shrink-0 cursor-pointer border-l border-border/20 shadow-2xs",
-                    activePill === "groups"
-                      ? "bg-primary text-primary-foreground"
-                      : "bg-muted/60 text-muted-foreground hover:text-foreground hover:bg-muted"
-                  )}
-                  title="Filtrar por pasta de grupos"
-                >
-                  <ChevronDown className="h-3 w-3" />
-                </button>
-              </DropdownMenuTrigger>
+              {groupFolders.length > 0 && (
+                <DropdownMenuTrigger asChild>
+                  <button
+                    type="button"
+                    className={cn(pillClass(activePill === "groups"), "rounded-l-none px-1.5 py-1.5")}
+                    aria-label="Filtrar por pasta de grupos"
+                    title="Filtrar por pasta de grupos"
+                  >
+                    <ChevronDown className="h-3 w-3" />
+                  </button>
+                </DropdownMenuTrigger>
+              )}
             </div>
 
             {groupFolders.length > 0 && (
               <DropdownMenuContent align="end" className="w-48 rounded-xl p-1 z-[10000]">
                 <DropdownMenuItem
-                  onClick={() => {
-                    handlePillSelect("groups");
-                    setFilters({ ...(filters as AdvancedChatFilters), groupFolderId: null });
-                  }}
+                  onClick={() => setFilters({ ...applyPill(filters as AdvancedChatFilters, "groups"), groupFolderId: null })}
                   className="text-xs font-semibold py-1.5 rounded-lg cursor-pointer"
                 >
                   Todas as pastas
@@ -701,14 +665,7 @@ export default function InboxList({
                 {groupFolders.map((f) => (
                   <DropdownMenuItem
                     key={f.id}
-                    onClick={() => {
-                      setActivePill("groups");
-                      setFilters({
-                        ...(filters as AdvancedChatFilters),
-                        conversationType: "group",
-                        groupFolderId: f.id,
-                      });
-                    }}
+                    onClick={() => setFilters({ ...applyPill(filters as AdvancedChatFilters, "groups"), groupFolderId: f.id })}
                     className="text-xs font-semibold py-1.5 rounded-lg cursor-pointer flex items-center gap-2"
                   >
                     <span
@@ -723,29 +680,27 @@ export default function InboxList({
           </DropdownMenu>
         </div>
 
-        {/* Banner Arquivadas */}
-        <div
-          onClick={() => {
-            const nextMode = isArchivedActive ? "active_only" : "archived_only";
-            setFilters({ ...(filters as AdvancedChatFilters), archiveMode: nextMode });
-          }}
-          className={cn(
-            "p-2.5 rounded-xl border border-border/40 flex items-center justify-between cursor-pointer transition-colors text-xs font-medium shadow-2xs",
-            isArchivedActive
-              ? "bg-primary/10 text-primary border-primary/30"
-              : "bg-muted/30 hover:bg-muted/60 text-foreground"
-          )}
-        >
-          <div className="flex items-center gap-2">
-            <Archive className="h-4 w-4 text-muted-foreground" />
-            <span className="font-semibold">
-              {isArchivedActive ? "Exibindo Arquivadas" : "Arquivadas"}
-            </span>
-          </div>
-          <div className="flex items-center gap-1 text-muted-foreground text-xs font-semibold">
-            <span>{archivedCount}</span>
-            <ChevronRight className="h-3.5 w-3.5" />
-          </div>
+        {/* O que já saiu da caixa de entrada */}
+        <div className="flex items-center gap-4 text-xs">
+          <button
+            type="button"
+            aria-pressed={activePill === "resolved"}
+            onClick={() => handlePillSelect(activePill === "resolved" ? "all" : "resolved")}
+            className={cn("flex items-center gap-1.5 py-0.5", activePill === "resolved" ? "font-semibold text-primary" : "text-muted-foreground hover:text-foreground")}
+          >
+            <CheckCircle2 className="h-3.5 w-3.5" /> Resolvidas
+          </button>
+          <button
+            type="button"
+            aria-pressed={isArchivedActive}
+            onClick={() => setFilters({
+              ...applyPill(filters as AdvancedChatFilters, "all"),
+              archiveMode: isArchivedActive ? "active_only" : "archived_only",
+            })}
+            className={cn("flex items-center gap-1.5 py-0.5", isArchivedActive ? "font-semibold text-primary" : "text-muted-foreground hover:text-foreground")}
+          >
+            <Archive className="h-3.5 w-3.5" /> Arquivadas ({archivedCount})
+          </button>
         </div>
 
         {/* Bulk Selection Bar */}
@@ -809,83 +764,36 @@ export default function InboxList({
 
       {/* 2. Conversations List Scroll Area */}
       <div className="flex-1 overflow-y-auto divide-y divide-border/20">
-        {/* Section 1: Fixadas (Pinned) */}
-        {!isArchivedActive && (
-          <div className="pb-1">
-            <div className="px-4 pt-3 pb-1.5 flex items-center gap-1.5 text-xs font-bold text-primary">
-              <Pin className="h-3.5 w-3.5 fill-current" />
-              <span>Fixadas ({1 + pinnedConversations.length})</span>
-            </div>
-
-            {/* Special Pinned Card: Copiloto IA */}
-            {!isSelectionMode && (
-              <div
-                onClick={() => onSelect("copilot-ia")}
-                className={cn(
-                  "mx-3 my-1.5 p-3 rounded-2xl cursor-pointer select-none transition-all duration-150 border flex items-center gap-3 relative group shadow-2xs",
-                  selectedId === "copilot-ia"
-                    ? "bg-purple-500/15 border-purple-500/40 shadow-xs ring-1 ring-purple-500/30"
-                    : "bg-purple-500/5 hover:bg-purple-500/10 border-purple-500/20"
-                )}
-              >
-                <div className="w-11 h-11 rounded-2xl bg-gradient-to-tr from-purple-600 to-indigo-600 text-white flex items-center justify-center shrink-0 shadow-xs group-hover:scale-105 transition-transform">
-                  <Sparkles className="w-5 h-5" />
-                </div>
-                <div className="flex-1 min-w-0">
-                  <div className="flex items-center justify-between">
-                    <div className="flex items-center gap-1.5 min-w-0">
-                      <span className="font-bold text-xs text-foreground truncate">
-                        Copiloto IA
-                      </span>
-                      <Badge
-                        variant="outline"
-                        className="bg-primary/10 text-primary border-primary/20 text-[9px] px-1 py-0 h-3.5 font-semibold shrink-0"
-                      >
-                        IA
-                      </Badge>
-                    </div>
-                    <span className="text-[10px] text-primary font-medium shrink-0">
-                      Online
-                    </span>
-                  </div>
-                  <p className="text-[11px] text-muted-foreground truncate mt-0.5">
-                    Assistente de Estratégia e Conteúdo
-                  </p>
-                  <div className="flex items-center justify-between pt-1">
-                    <div className="flex items-center gap-1">
-                      <span className="text-[10px] text-muted-foreground/80 flex items-center gap-0.5 bg-muted/60 px-1.5 py-0.2 rounded-md font-medium">
-                        <Clock className="h-2.5 w-2.5" />
-                        <span>Pendente</span>
-                      </span>
-                      <span className="text-[10px] px-1.5 py-0.2 rounded-md font-semibold text-blue-600 bg-blue-500/10 border border-blue-500/20 uppercase tracking-tight">
-                        Aberto
-                      </span>
-                    </div>
-                    <Pin className="h-3.5 w-3.5 text-primary fill-primary" />
-                  </div>
-                </div>
-              </div>
-            )}
-
-            {/* Other Pinned Conversations */}
+        {(pinnedConversations.length > 0 || (showCopilot && copilot.pinned)) && (
+          <div>
+            <div className="px-4 pt-2.5 pb-1 text-[11px] font-semibold text-muted-foreground">Fixadas</div>
+            {showCopilot && copilot.pinned && renderCopilotItem()}
             {pinnedConversations.map(renderConversationItem)}
+            {normalConversations.length > 0 && (
+              <div className="px-4 pt-2.5 pb-1 text-[11px] font-semibold text-muted-foreground">Recentes</div>
+            )}
           </div>
         )}
 
-        {/* Section 2: Conversas (Normal) */}
         <div>
-          <div className="px-4 pt-3 pb-1 flex items-center gap-1.5 text-xs font-bold text-primary">
-            <MessageSquare className="h-3.5 w-3.5 fill-current" />
-            <span>Conversas</span>
-          </div>
+          {normalConversations.map((conv, index) => (
+            <Fragment key={conv.id}>
+              {showCopilot && !copilot.pinned && index === copilotIndex && renderCopilotItem()}
+              {renderConversationItem(conv)}
+            </Fragment>
+          ))}
+          {showCopilot && !copilot.pinned && copilotIndex === -1 && renderCopilotItem()}
 
-          {normalConversations.length === 0 && pinnedConversations.length === 0 ? (
-            <div className="flex flex-col items-center justify-center py-12 px-4 text-center text-muted-foreground/60 space-y-2">
-              <MessageSquare className="h-10 w-10 opacity-30 animate-pulse text-primary" />
-              <p className="text-xs font-medium">Nenhuma conversa encontrada</p>
+          {normalConversations.length === 0 && pinnedConversations.length === 0 && !showCopilot && !isRefreshing && (
+            <div className="flex flex-col items-center gap-3 px-6 py-12 text-center">
+              <p className="text-[13px] text-muted-foreground">{EMPTY_TEXT[isArchivedActive ? "archived" : localSearch.trim() ? "search" : activePill]}</p>
+              {localSearch.trim() && searchedPhone && (
+                <Button size="sm" className="gap-2" onClick={() => onNewConversation(localSearch)}>
+                  <MessageSquarePlus className="h-4 w-4" />
+                  Conversar com {formatPhone(searchedPhone)}
+                </Button>
+              )}
             </div>
-          ) : (
-            normalConversations.map(renderConversationItem)
           )}
         </div>
 

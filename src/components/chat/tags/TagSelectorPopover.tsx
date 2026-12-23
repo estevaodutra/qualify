@@ -16,6 +16,9 @@ interface TagSelectorPopoverProps {
   onTagsChange?: (newTags: string[]) => void;
   trigger?: React.ReactNode;
   align?: "start" | "center" | "end";
+  /** Abertura controlada por quem usa (ex.: item "Etiquetar" do menu). */
+  open?: boolean;
+  onOpenChange?: (open: boolean) => void;
 }
 
 export function TagSelectorPopover({
@@ -24,12 +27,16 @@ export function TagSelectorPopover({
   onTagsChange,
   trigger,
   align = "start",
+  open: controlledOpen,
+  onOpenChange,
 }: TagSelectorPopoverProps) {
   const { activeCompany } = useCompany();
   const { toast } = useToast();
   const queryClient = useQueryClient();
 
-  const [open, setOpen] = useState(false);
+  const [internalOpen, setInternalOpen] = useState(false);
+  const open = controlledOpen ?? internalOpen;
+  const setOpen = onOpenChange ?? setInternalOpen;
   const [searchQuery, setSearchQuery] = useState("");
   const [isUpdating, setIsUpdating] = useState(false);
 
@@ -144,6 +151,7 @@ export function TagSelectorPopover({
       </PopoverTrigger>
       <PopoverContent
         align={align}
+        onClick={(e) => e.stopPropagation()}
         className="w-56 p-2 rounded-2xl border border-white/20 bg-card/95 backdrop-blur-2xl shadow-xl space-y-2 z-[9999]"
       >
         <div className="flex items-center gap-1.5 px-2 py-1 text-xs font-bold text-foreground">

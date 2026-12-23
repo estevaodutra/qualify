@@ -11,12 +11,26 @@ import {
 import { cn } from "@/lib/utils";
 import {
   Zap, Search, MessageSquare, Image as ImageIcon, Video, Mic,
-  Radio, FileText, Link2, Sparkles, TrendingUp, Layers
+  Radio, FileText, Link2, Sparkles, TrendingUp, Settings, Send
 } from "lucide-react";
+import QuickRepliesManagerModal from "./QuickRepliesManagerModal";
 
 interface QuickRepliesPanelPopoverProps {
   onSelectReply: (reply: QuickReply) => void;
   disabled?: boolean;
+}
+
+/** Avisa que esta resposta não passa pelo campo de texto: o clique já envia ao cliente. */
+export function AutoSendBadge({ reply }: { reply: QuickReply }) {
+  if (!(reply.content_json as any)?.auto_send) return null;
+  return (
+    <span
+      title="Esta resposta é enviada ao cliente assim que você clica"
+      className="inline-flex shrink-0 items-center gap-1 rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-bold text-amber-700 dark:text-amber-400"
+    >
+      <Send className="h-2.5 w-2.5" /> Envia na hora
+    </span>
+  );
 }
 
 export default function QuickRepliesPanelPopover({
@@ -26,6 +40,7 @@ export default function QuickRepliesPanelPopover({
   const [open, setOpen] = useState(false);
   const [activeTab, setActiveTab] = useState<"all" | "by_group" | "most_used">("all");
   const [search, setSearch] = useState("");
+  const [isManagerOpen, setIsManagerOpen] = useState(false);
 
   const { groups, quickReplies, isLoading } = useQuickReplies();
 
@@ -64,8 +79,9 @@ export default function QuickRepliesPanelPopover({
 
   // Filter active replies
   const activeReplies = useMemo(() => {
-    return quickReplies.filter(r => r.active);
-  }, [quickReplies]);
+    const inactiveGroups = new Set(groups.filter(g => g.active === false).map(g => g.id));
+    return quickReplies.filter(r => r.active !== false && !(r.group_id && inactiveGroups.has(r.group_id)));
+  }, [quickReplies, groups]);
 
   // Filtered by search
   const filteredReplies = useMemo(() => {
@@ -117,6 +133,8 @@ export default function QuickRepliesPanelPopover({
   };
 
   return (
+    <>
+    <QuickRepliesManagerModal open={isManagerOpen} onOpenChange={setIsManagerOpen} />
     <Popover open={open} onOpenChange={setOpen}>
       <PopoverTrigger asChild>
         <Button
@@ -126,14 +144,14 @@ export default function QuickRepliesPanelPopover({
           title="Respostas Rápidas (⚡)"
           className="h-9 w-9 shrink-0 text-muted-foreground hover:text-amber-500 hover:bg-amber-500/10 mb-0.5 rounded-xl cursor-pointer transition-colors"
         >
-          <Zap className="h-4.5 w-4.5 fill-amber-500/20 text-amber-500" />
+          <Zap className="h-[18px] w-[18px] fill-amber-500/20 text-amber-500" />
         </Button>
       </PopoverTrigger>
 
       <PopoverContent
         side="top"
         align="start"
-        className="w-80 p-0 bg-popover/95 backdrop-blur-2xl border border-border/80 rounded-2xl shadow-2xl z-[9990] overflow-hidden"
+        className="w-[min(24rem,calc(100vw-2rem))] p-0 bg-popover/95 backdrop-blur-2xl border border-border/80 rounded-2xl shadow-2xl z-[9990] overflow-hidden"
       >
         {/* Header Tabs */}
         <div className="p-3 border-b border-border/40 bg-card/20 space-y-2">
@@ -141,7 +159,18 @@ export default function QuickRepliesPanelPopover({
             <span className="text-xs font-extrabold text-foreground flex items-center gap-1.5">
               <Zap className="h-3.5 w-3.5 text-amber-500 fill-amber-500/30" /> Respostas Rápidas
             </span>
-            <span className="text-[10px] text-muted-foreground font-mono">Use / no chat</span>
+            <span className="flex items-center gap-1 text-[11px] text-muted-foreground">
+              ou digite / no chat
+              <button
+                type="button"
+                onClick={() => { setOpen(false); setIsManagerOpen(true); }}
+                className="rounded-lg p-1.5 hover:bg-muted hover:text-foreground"
+                aria-label="Gerenciar respostas rápidas"
+                title="Gerenciar respostas rápidas"
+              >
+                <Settings className="h-3.5 w-3.5" />
+              </button>
+            </span>
           </div>
 
           {/* Filter Tabs */}
@@ -194,7 +223,7 @@ export default function QuickRepliesPanelPopover({
         </div>
 
         {/* List Content */}
-        <div className="max-h-64 overflow-y-auto divide-y divide-border/20 p-1">
+        <div className="max-h-80 overflow-y-auto divide-y divide-border/20 p-1">
           {isLoading ? (
             <div className="py-8 text-center text-xs text-muted-foreground">
               Carregando...
@@ -233,11 +262,12 @@ export default function QuickRepliesPanelPopover({
                           <span className="font-bold text-xs text-foreground truncate">
                             {reply.name}
                           </span>
-                          <span className="text-[10px] font-mono font-bold text-primary">
-                            /{reply.shortcut}
+                          <span className="flex shrink-0 items-center gap-1">
+                            <AutoSendBadge reply={reply} />
+                            <span className="text-[10px] font-mono font-bold text-primary">/{reply.shortcut}</span>
                           </span>
                         </div>
-                        <p className="text-[10px] text-muted-foreground truncate">
+                        <p className="text-[11px] text-muted-foreground truncate">
                           {getReplyPreview(reply)}
                         </p>
                       </div>
@@ -269,8 +299,11 @@ export default function QuickRepliesPanelPopover({
                       <span className="font-bold text-xs text-foreground truncate">
                         {reply.name}
                       </span>
-                      <span className="text-[10px] font-mono font-bold text-primary bg-primary/10 px-1.5 py-0.2 rounded">
-                        /{reply.shortcut}
+                      <span className="flex shrink-0 items-center gap-1">
+                        <AutoSendBadge reply={reply} />
+                        <span className="text-[10px] font-mono font-bold text-primary bg-primary/10 px-1.5 py-0.2 rounded">
+                          /{reply.shortcut}
+                        </span>
                       </span>
                     </div>
                     <p className="text-[11px] text-muted-foreground truncate leading-snug">
@@ -284,5 +317,6 @@ export default function QuickRepliesPanelPopover({
         </div>
       </PopoverContent>
     </Popover>
+    </>
   );
 }
