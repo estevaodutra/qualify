@@ -357,6 +357,9 @@ export default function AdminInstances() {
     if (!cancelingInstance) return;
     setIsCanceling(true);
     try {
+      // Apaga a sessão no WAHA antes de limpar o vínculo (senão ela fica lá sem dono).
+      const { error: disconnectError } = await supabase.functions.invoke("connect-instance", { body: { instanceId: cancelingInstance.id, method: "disconnect" } });
+      if (disconnectError) throw new Error("O WhatsApp não confirmou a desconexão. Tente de novo em alguns instantes.");
       await (supabase as any).from("instances").update({
         status: "disconnected",
         payment_status: "CANCELED",

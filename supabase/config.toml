@@ -114,6 +114,9 @@ verify_jwt = false
 [functions.refresh-instance-status]
 verify_jwt = false
 
+[functions.cleanup-waha-sessions]
+verify_jwt = false
+
 [functions.scheduling-dispatch]
 verify_jwt = false
 

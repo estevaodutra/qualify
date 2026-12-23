@@ -221,9 +221,10 @@ export default function Instances({
     if (instanceToDisconnect) {
       setIsSaving(true);
       try {
-        await supabase.functions.invoke("connect-instance", {
+        const { error: disconnectError } = await supabase.functions.invoke("connect-instance", {
           body: { instanceId: instanceToDisconnect.id, method: "disconnect" }
         });
+        if (disconnectError) throw new Error("O WhatsApp não confirmou a desconexão. Tente de novo em alguns instantes.");
 
         await updateInstance({
           id: instanceToDisconnect.id,
@@ -1421,7 +1422,7 @@ export default function Instances({
           <AlertDialogHeader>
             <AlertDialogTitle>Desconectar Instância?</AlertDialogTitle>
             <AlertDialogDescription>
-              Isso irá desconectar a sessão ativa no WhatsApp e remover a associação do ID de sessão nesta instância.
+              Isso irá desconectar o WhatsApp e excluir a sessão do servidor. Para voltar a usar, será preciso ler um novo QR Code.
               As campanhas e fluxos continuarão existindo, mas não poderão realizar disparos por esta instância até que ela seja conectada novamente.
               {instanceToDisconnect && <span className="block mt-2 font-medium text-foreground">
                   {instanceToDisconnect.name} (ID: {instanceToDisconnect.idInstance})

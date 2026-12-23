@@ -13,8 +13,8 @@
 const TERMINAL_STATES = new Set(["STOPPED", "FAILED", "DISCONNECTED", "UNPAIRED", "LOGOUT", "LOGGED_OUT", "NOT_FOUND"]);
 // Só estes apagam o vínculo: logout explícito ou sessão que não existe mais no WAHA. STOPPED/FAILED
 // acontecem também num reinício rápido (ex.: ajuste de webhooks) e chegam fora de ordem; apagar o
-// vínculo ali fazia a instância perder as mensagens recebidas e pedir QR de novo. A reconexão já
-// inicia/reinicia uma sessão parada e cria uma nova se ela não existir.
+// vínculo ali fazia a instância perder as mensagens recebidas e pedir QR de novo. Quem descarta essas
+// sessões é a reconexão (que sempre cria uma nova) e a limpeza de hora em hora (_shared/waha-cleanup.ts).
 const UNLINK_STATES = new Set(["LOGOUT", "LOGGED_OUT", "NOT_FOUND"]);
 const CONNECTED_STATES = new Set(["WORKING", "CONNECTED", "CONNECTED_TO_WHATSAPP", "OPEN"]);
 const WAITING_STATES = new Set(["SCAN_QR_CODE", "WAITING_FOR_QR", "WAITING CONNECTION", "WAITINGCONNECTION", "QR"]);
@@ -65,9 +65,17 @@ export function statusSource(source: string): string {
   return `${source}|${new Date().toISOString()}`;
 }
 
-/** Marca a instância como desconectada e apaga o vínculo com a sessão do WAHA. */
-export async function unlinkInstanceSession(supabase: any, instanceId: string, extraUpdates: Record<string, unknown> = {}) {
-  const { error } = await supabase
+/**
+ * Marca a instância como desconectada e apaga o vínculo com a sessão do WAHA. Com onlySession, só age
+ * se a instância ainda estiver nessa sessão (não derruba uma conexão nova feita nesse meio-tempo).
+ */
+export async function unlinkInstanceSession(
+  supabase: any,
+  instanceId: string,
+  extraUpdates: Record<string, unknown> = {},
+  onlySession?: string | null,
+) {
+  let query = supabase
     .from("instances")
     .update({
       ...extraUpdates,
@@ -76,6 +84,8 @@ export async function unlinkInstanceSession(supabase: any, instanceId: string, e
       external_instance_token: null,
     })
     .eq("id", instanceId);
+  if (onlySession) query = query.eq("external_instance_id", onlySession);
+  const { error } = await query;
 
   if (error) {
     console.error(`[instance-session] Falha ao desvincular a instância ${instanceId}:`, error.message);

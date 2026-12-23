@@ -1,5 +1,6 @@
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
-import { shouldUnlinkSession, statusFromProviderState, statusSource, unlinkInstanceSession } from "../_shared/instance-session.ts";
+import { shouldUnlinkSession, statusFromProviderState, statusSource } from "../_shared/instance-session.ts";
+import { discardInstanceSession } from "../_shared/waha-cleanup.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -234,7 +235,7 @@ Deno.serve(async (req) => {
     // e a reconexão precisa criar uma nova (ver _shared/instance-session.ts).
     const unlink = resolvedStatus === "disconnected" && shouldUnlinkSession(previousStatus, body.status);
     const { error: updateError } = unlink
-      ? await unlinkInstanceSession(supabase, instanceId, { status_source: updates.status_source })
+      ? await discardInstanceSession(supabase, instance, { status_source: updates.status_source })
       : await supabase
           .from("instances")
           .update(updates)
